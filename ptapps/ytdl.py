@@ -1,37 +1,14 @@
-"""Downloader: a yt-dlp front end.
+"""Downloader: a yt-dlp front end (see README for the user-facing tour).
 
-Paste a link (Paste button, or paste into the field) and the options appear
-once yt-dlp has read the page. Download, then the iOS "Save to…" sheet asks
-where it goes.
+Paste a link; options appear once yt-dlp has read the page; download; the iOS
+"Save to…" sheet asks where it goes. Profiles and site rules are data, in
+ytdl_sites.toml (overridable via data/ytdl/sites.toml).
 
-Profiles (picked automatically from the link, switchable):
-- Video: formats with sound, or audio only; basic tags.
-- Music (music.youtube.com): best taggable audio, every field YouTube Music
-  provides (artists, album, album artist, year, genre, track/disc number),
-  album art cropped square.
-- Audiobook (long, chaptered, or titled "audiobook"): best audio, cover,
-  author/narrator/description, the page's chapters, saved as .m4b with the
-  audiobook media kind so Apple Books and BookPlayer file it correctly.
-Audio-only m4a downloads are also remuxed out of YouTube's fragmented DASH
-container into a plain MP4 (ptlib/mp4edit.py), which is what ffmpeg's "m4a
-fixup" does on a desktop.
-
-No ffmpeg on iOS, so nothing can be merged or converted:
-- Video lists formats that already carry sound first; video-only streams are
-  listed last and marked "no audio".
-- Audio lists audio-only streams as the site serves them (m4a preferred).
-- Metadata is written with mutagen (pure Python) into m4a/mp4/mov, mp3,
-  ogg/opus and flac. WebM can't be tagged; the picker says so.
-- yt-dlp's ffmpeg-based fixups are turned off.
-
-yt-dlp and mutagen are installed on first use from PyPI (ptlib/pydeps.py):
-the newest wheel this Python accepts, SHA-256 checked. On Pythonista's
-Python 3.10 that is yt-dlp 2026.10.21 (later releases need 3.11). Update
-them from the "yt-dlp" button.
-
-Single videos only (playlists: the first entry). Some sites, YouTube
-especially, need a JavaScript runtime for full format lists; iOS has none, so
-those may offer fewer formats or fail with the error yt-dlp reports.
+No ffmpeg on iOS, so nothing is merged or re-encoded: video prefers formats
+that already carry sound, tags go in with mutagen, and audio m4a is remuxed
+in pure Python (ptlib/mp4edit.py) for the DASH fixup, chapters and .m4b.
+yt-dlp, mutagen and (on Python 3.10) tomli install from PyPI via
+ptlib/pydeps.py. YouTube may offer fewer formats without a JS runtime.
 """
 import os
 import re
@@ -152,82 +129,99 @@ def default_choice(options, mode):
     return (muxed or options)[0]
 
 
-PROFILES = ('video', 'music', 'audiobook')
-
-# Fields shown per profile, in order, with their label in that profile.
-PROFILE_FIELDS = {
-    'video': [('title', 'Title'), ('artist', 'Channel'), ('date', 'Year'), ('comment', 'Comment')],
-    'music': [('title', 'Title'), ('artist', 'Artist'), ('album', 'Album'), ('album_artist', 'Album artist'),
-              ('date', 'Year'), ('genre', 'Genre'), ('track', 'Track #'), ('disc', 'Disc #'),
-              ('comment', 'Comment')],
-    'audiobook': [('title', 'Title'), ('artist', 'Author'), ('narrator', 'Narrator'), ('date', 'Year'),
-                  ('genre', 'Genre'), ('description', 'Description')],
-}
-PAIRED = {('date', 'genre'), ('track', 'disc')}  # shown side by side
-AUDIOBOOK_WORDS = re.compile(r'\b(audio ?book|unabridged|narrated by|full book|livre audio|h(ö|oe)rbuch)\b', re.I)
+# ---- settings (ytdl_sites.toml) ----
+SITES_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'ytdl_sites.toml')
+SITES_URL = 'https://raw.githubusercontent.com/NeonSupernova/pockettools/main/ptapps/ytdl_sites.toml'
 
 
-def detect_profile(info, url=''):
-    """(profile, reason) from the link and page."""
-    host = (url or info.get('webpage_url') or '').lower()
-    if 'music.youtube.com' in host:
-        return 'music', 'music.youtube.com link'
-    text = ' '.join(str(info.get(k) or '') for k in ('title', 'description', 'album'))
-    text += ' ' + ' '.join(info.get('tags') or []) + ' ' + ' '.join(info.get('categories') or [])
-    dur = info.get('duration') or 0
-    chapters = info.get('chapters') or []
-    if AUDIOBOOK_WORDS.search(text):
-        return 'audiobook', 'title/description mentions an audiobook'
-    if dur >= 90 * 60 and len(chapters) >= 3 and not (info.get('vcodec') not in (None, 'none') and
-                                                      'music' in text.lower()):
-        return 'audiobook', 'long and chaptered (%s, %d chapters)' % (human_time(dur), len(chapters))
-    if info.get('track') and (info.get('artist') or info.get('artists')):
-        return 'music', 'page has track/artist data'
-    return 'video', None
+def load_settings():
+    """ytdl_sites.toml, overlaid with data/ytdl/sites.toml if present."""
+    try:
+        import tomllib  # Python 3.11+
+    except ImportError:
+        pydeps.ensure('tomli')  # the same parser, packaged for 3.10
+        import tomli as tomllib
+    if not os.path.exists(SITES_FILE):  # installed by an updater that skipped .toml files
+        with open(SITES_FILE, 'wb') as f:
+            f.write(pydeps.fetch(SITES_URL))
+    with open(SITES_FILE, 'rb') as f:
+        cfg = tomllib.load(f)
+    user = os.path.join(storage.BASE, APP, 'sites.toml')
+    mine = tomllib.load(open(user, 'rb')) if os.path.exists(user) else {}
+    cfg['site'] = mine.pop('site', []) + cfg.get('site', [])
+    for sect in ('profiles', 'detect'):
+        for name, vals in mine.pop(sect, {}).items():
+            cfg.setdefault(sect, {}).setdefault(name, {}).update(vals)
+    cfg.update(mine)
+    for prof in cfg['profiles'].values():
+        prof['fields'] = [f for f in prof.get('fields', []) if f.get('key') in mediatags.FIELDS]
+    return cfg
 
 
-def _join(v):
-    if isinstance(v, (list, tuple)):
-        return ', '.join(str(x) for x in v if x)
-    return str(v or '')
+def _host(url):
+    m = re.match(r'https?://([^/:?#]+)', url or '', re.I)
+    return m.group(1).lower() if m else ''
 
 
-def default_meta(info, profile='video'):
-    date = info.get('release_year') or (info.get('release_date') or info.get('upload_date') or '')[:4]
-    cats = info.get('categories') or []
-    genres = info.get('genres') or ([info['genre']] if info.get('genre') else [])
-    artists = info.get('artists') or ([info['artist']] if info.get('artist') else [])
-    channel = info.get('uploader') or info.get('channel') or info.get('creator') or ''
-    url = info.get('webpage_url') or info.get('original_url') or ''
-    m = {
-        'title': info.get('track') or info.get('title') or '',
-        'artist': _join(artists) or channel,
-        'album': info.get('album') or '',
-        'album_artist': _join(info.get('album_artists') or info.get('album_artist')) or (artists[0] if artists else ''),
-        'date': str(date or ''),
-        'genre': _join(genres) or (cats[0] if cats else ''),
-        'track': str(info.get('track_number') or ''),
-        'disc': str(info.get('disc_number') or ''),
-        'narrator': '',
-        'description': '',
-        'comment': url,
-    }
-    if profile == 'video':
-        m['title'] = info.get('title') or m['title']
-        m['artist'] = channel or m['artist']
-    elif profile == 'audiobook':
-        title = info.get('album') or info.get('title') or ''
-        m.update(title=re.sub(r'\s*[\(\[]?(full )?(audio ?book|unabridged)[\)\]]?\s*', ' ', title, flags=re.I).strip(' -|') or title,
-                 artist=_join(artists) or channel, genre='Audiobook',
-                 description=(info.get('description') or '')[:4000])
-        nar = re.search(r'narrated by[:\s]+([^\n,.|]+)', info.get('description') or '', re.I)
-        m['narrator'] = nar.group(1).strip() if nar else ''
-    return m
+def site_rules(cfg, url):
+    h = _host(url)
+    return [r for r in cfg.get('site', []) if any(h == d or h.endswith('.' + d) for d in r.get('host', []))]
 
 
-def default_name(meta, profile):
-    t, a = meta.get('title') or '', meta.get('artist') or ''
-    return safe_name('%s - %s' % (a, t) if profile in ('music', 'audiobook') and a and t else t)
+def site_opts(cfg, url):
+    return dict(kv for r in site_rules(cfg, url) for kv in r.get('ytdlp', {}).items())
+
+
+def detect_profile(cfg, info, url=''):
+    """(profile, reason): site rules first, then [detect.<profile>] checks in file order."""
+    url = url or info.get('webpage_url') or ''
+    for r in site_rules(cfg, url):
+        if r.get('profile') in cfg['profiles']:
+            return r['profile'], '%s link' % _host(url)
+    text = ' '.join([str(info.get(k) or '') for k in ('title', 'description', 'album')] + (info.get('tags') or []))
+    dur, n = info.get('duration') or 0, len(info.get('chapters') or [])
+    for name, rule in cfg.get('detect', {}).items():
+        if name not in cfg['profiles']:
+            continue
+        if rule.get('words') and re.search(r'\b(%s)\b' % rule['words'], text, re.I):
+            return name, 'title/description says %s' % name
+        if 'min_minutes' in rule and dur >= rule['min_minutes'] * 60 and n >= rule.get('min_chapters', 0):
+            return name, 'long and chaptered (%s, %d chapters)' % (human_time(dur), n)
+        if rule.get('needs') and all(any(info.get(k) for k in need.split('|')) for need in rule['needs']):
+            return name, 'page has %s data' % '/'.join(x.split('|')[0] for x in rule['needs'])
+    return cfg.get('default_profile', 'video'), None
+
+
+def field_value(page, spec):
+    """One [profiles.*] field: first usable page key in `from`, or a fixed `value`."""
+    if 'value' in spec:
+        return str(spec['value'])
+    for k in spec.get('from', []):
+        v = page.get(k)
+        if isinstance(v, (list, tuple)):
+            v = v[:1] if spec.get('first') else v
+            v = ', '.join(str(x) for x in v if x)
+        v = str(v or '')
+        m = re.search(spec['pattern'], v, re.I) if spec.get('pattern') else None
+        v = m.group(1) if m else ('' if spec.get('pattern') else v)
+        if spec.get('strip'):
+            v = re.sub(spec['strip'], ' ', v, flags=re.I).strip(' -|') or v
+        v = v.strip()[:spec.get('max', 1000)]
+        if v:
+            return v
+    return ''
+
+
+def default_meta(info, prof):
+    year = info.get('release_year') or (info.get('release_date') or info.get('upload_date') or '')[:4]
+    page = dict(info, _year=str(year or ''), _url=info.get('webpage_url') or info.get('original_url') or '')
+    return dict((f['key'], field_value(page, f)) for f in prof['fields'])
+
+
+def default_name(meta, prof):
+    import collections
+    name = prof.get('name', '{title}').format_map(collections.defaultdict(str, meta))
+    return safe_name(name.strip(' -') or meta.get('title') or '')
 
 
 def chapter_lines(chapters):
@@ -383,7 +377,8 @@ class DownloaderView(ui.View):
         self.title_lbl = theme.label('', 15, theme.TEXT, bold=True, align=ui.ALIGN_LEFT, lines=2)
         self.sub_lbl = theme.label('', 12, theme.MUTED, align=ui.ALIGN_LEFT, lines=2)
         self.profile = ui.SegmentedControl()
-        self.profile.segments = ['Video', 'Music', 'Audiobook']
+        self.cfg = None           # ytdl_sites.toml, loaded with yt-dlp
+        self.profile.segments = ['Video']
         self.profile.selected_index = 0
         self.profile.tint_color = theme.AMBER
         self.profile.action = self.on_profile
@@ -461,11 +456,16 @@ class DownloaderView(ui.View):
 
     @property
     def profile_key(self):
-        return PROFILES[self.profile.selected_index]
+        names = list(self.cfg['profiles']) if self.cfg else ['video']
+        return names[min(self.profile.selected_index, len(names) - 1)]
+
+    @property
+    def prof(self):
+        return self.cfg['profiles'][self.profile_key] if self.cfg else {'fields': [], 'audio_only': False}
 
     @property
     def mode_key(self):
-        if self.profile_key != 'video':
+        if self.prof.get('audio_only'):
             return 'audio'
         return ('video', 'audio')[self.mode.selected_index]
 
@@ -495,113 +495,85 @@ class DownloaderView(ui.View):
         self.scroll.frame = (0, 96, W, self.height - 96)
         self.relayout()
 
+    def _row(self, lbl, sw, y, text, enabled=True, gap=0):
+        """A label with a switch on the right; returns the next y."""
+        W, p = self.width, 8
+        lbl.text, lbl.text_color, sw.enabled = text, theme.TEXT if enabled else theme.MUTED, enabled
+        lbl.frame = (p + 2, y, W - 2 * p - 60 - gap, 31)
+        sw.frame = (W - p - 51, y, 51, 31)
+        return y + 31 + 8
+
     def relayout(self):
         W, p = self.width, 8
-        y = p
-        inner = W - 2 * p
-        has = self.info is not None
-        self.scroll.hidden = not has
-        if not has:
+        y, inner, half = p, W - 2 * p, (W - 3 * p) / 2.0
+        self.scroll.hidden = self.info is None
+        if self.info is None:
             return
-        th = 72
-        self.thumb.frame = (p, y, th * 16 / 9.0, th)
-        tx = p + th * 16 / 9.0 + p
-        self.title_lbl.frame = (tx, y, W - tx - p, 40)
-        self.sub_lbl.frame = (tx, y + 40, W - tx - p, 32)
-        y += th + 12
+        tw = 72 * 16 / 9.0
+        self.thumb.frame = (p, y, tw, 72)
+        self.title_lbl.frame = (2 * p + tw, y, W - 3 * p - tw, 40)
+        self.sub_lbl.frame = (2 * p + tw, y + 40, W - 3 * p - tw, 32)
+        y += 84
         self.profile.frame = (p, y, inner, 32)
-        y += 32 + 2
-        self.profile_note.frame = (p + 2, y, inner, 16)
-        y += 16 + 6
-        self.mode.hidden = self.profile_key != 'video'
+        self.profile_note.frame = (p + 2, y + 34, inner, 16)
+        y += 56
+        self.mode.hidden = bool(self.prof.get('audio_only'))
         if not self.mode.hidden:
             self.mode.frame = (p, y, inner, 30)
-            y += 30 + 10
+            y += 40
         self.fmt_hdr.frame = (p + 2, y, inner, 14)
-        y += 16
-        self.fmt_btn.frame = (p, y, inner, 40)
-        y += 40 + 4
+        self.fmt_btn.frame = (p, y + 16, inner, 40)
+        y += 60
         self.fmt_note.hidden = not self.fmt_note.text
         if self.fmt_note.text:
             self.fmt_note.frame = (p + 2, y, inner - 4, 32)
             y += 34
-        y += 6
-        self.name_hdr.frame = (p + 2, y, inner, 14)
-        y += 16
-        self.name_field.frame = (p, y, inner, 36)
-        y += 36 + 12
+        self.name_hdr.frame = (p + 2, y + 6, inner, 14)
+        self.name_field.frame = (p, y + 22, inner, 36)
+        y += 70
         cur = self.current
-        taggable = bool(cur and cur['taggable'])
+        tagg = bool(cur and cur['taggable'])
         self.meta_hdr.frame = (p + 2, y, inner, 14)
-        y += 18
-        self.meta_switch.frame = (W - p - 51, y, 51, 31)
-        self.meta_switch_lbl.frame = (p + 2, y, inner - 60, 31)
-        self.meta_switch.enabled = taggable
-        self.meta_switch_lbl.text = 'Write tags into the file' if taggable else (
-            'Tags: not possible for .%s' % cur['ext'] if cur else 'Tags')
-        self.meta_switch_lbl.text_color = theme.TEXT if taggable else theme.MUTED
-        y += 31 + 8
-        show_meta = taggable and self.meta_switch.value
-        half = (inner - p) / 2.0
-        fields = PROFILE_FIELDS[self.profile_key]
-        shown = set(k for k, _ in fields) if show_meta else set()
+        y = self._row(self.meta_switch_lbl, self.meta_switch, y + 18, 'Write tags into the file' if tagg else
+                      ('Tags: not possible for .%s' % cur['ext'] if cur else 'Tags'), tagg)
+        show = tagg and self.meta_switch.value
+        fields = self.prof['fields'] if show else []
+        keys = set(f['key'] for f in fields)
         for k in self.meta_fields:
-            self.meta_fields[k].hidden = self.meta_labels[k].hidden = k not in shown
-        for v in (self.cover_switch, self.cover_lbl):
-            v.hidden = not show_meta
-        if show_meta:
-            rows, i = [], 0
-            while i < len(fields):
-                if i + 1 < len(fields) and (fields[i][0], fields[i + 1][0]) in PAIRED:
-                    rows.append(fields[i:i + 2])
-                    i += 2
-                else:
-                    rows.append(fields[i:i + 1])
-                    i += 1
-            for row in rows:
-                w = inner if len(row) == 1 else half
-                for j, (k, label) in enumerate(row):
-                    x = p + j * (half + p)
-                    self.meta_labels[k].text = label
-                    self.meta_labels[k].frame = (x + 2, y, w, 14)
-                    self.meta_fields[k].frame = (x, y + 15, w, 34)
-                y += 15 + 34 + 6
-            self.cover_lbl.text = ('Embed album art (cropped square)' if self.profile_key == 'music'
-                                   else 'Embed thumbnail as cover art')
-            self.cover_switch.frame = (W - p - 51, y, 51, 31)
-            self.cover_lbl.frame = (p + 2, y, inner - 60, 31)
-            y += 31 + 8
-        book = self.profile_key == 'audiobook'
+            self.meta_fields[k].hidden = self.meta_labels[k].hidden = k not in keys
+        self.cover_switch.hidden = self.cover_lbl.hidden = not show
+        i = 0
+        while i < len(fields):  # consecutive `half` fields share a row
+            row = fields[i:i + 2] if fields[i].get('half') and fields[i + 1:i + 2] and fields[i + 1].get('half') else fields[i:i + 1]
+            for j, f in enumerate(row):
+                x, w = p + j * (half + p), inner if len(row) == 1 else half
+                self.meta_labels[f['key']].text = f.get('label', f['key'].title())
+                self.meta_labels[f['key']].frame = (x + 2, y, w, 14)
+                self.meta_fields[f['key']].frame = (x, y + 15, w, 34)
+            y, i = y + 55, i + len(row)
+        if show:
+            y = self._row(self.cover_lbl, self.cover_switch, y, 'Embed album art (cropped square)'
+                          if self.prof.get('square_cover') else 'Embed thumbnail as cover art')
+        book = bool(self.prof.get('m4b'))
         for v in (self.ch_switch, self.ch_lbl, self.ch_btn, self.m4b_switch, self.m4b_lbl):
             v.hidden = not book
         if book:
-            n = len(self.chapters)
-            can = self.can_m4b
-            self.ch_lbl.text = ('Chapters: %d from the page' % n) if n else 'No chapters on this page'
-            self.ch_switch.enabled = bool(n) and can
+            n, can = len(self.chapters), self.can_m4b
             self.ch_btn.hidden = not n
-            self.ch_lbl.text_color = theme.TEXT if (n and can) else theme.MUTED
-            self.ch_lbl.frame = (p + 2, y, inner - 60 - 64, 31)
             self.ch_btn.frame = (W - p - 51 - 8 - 56, y + 2, 56, 27)
-            self.ch_switch.frame = (W - p - 51, y, 51, 31)
-            y += 31 + 8
-            self.m4b_switch.enabled = can
-            self.m4b_lbl.text = 'Save as audiobook (.m4b)' if can else '.m4b needs an m4a audio format'
-            self.m4b_lbl.text_color = theme.TEXT if can else theme.MUTED
-            self.m4b_lbl.frame = (p + 2, y, inner - 60, 31)
-            self.m4b_switch.frame = (W - p - 51, y, 51, 31)
-            y += 31 + 8
-        y += 6
-        self.dl_btn.frame = (p, y, inner, 48)
-        y += 48 + 8
-        self.progress_bg.frame = (p, y, inner, 8)
-        y += 8 + 12
+            y = self._row(self.ch_lbl, self.ch_switch, y, ('Chapters: %d from the page' % n) if n else
+                          'No chapters on this page', bool(n) and can, gap=64)
+            y = self._row(self.m4b_lbl, self.m4b_switch, y, 'Save as audiobook (.m4b)' if can else
+                          '.m4b needs an m4a audio format', can)
+        self.dl_btn.frame = (p, y + 6, inner, 48)
+        self.progress_bg.frame = (p, y + 62, inner, 8)
+        y += 82
         done = self.last_file is not None and os.path.exists(self.last_file)
         self.save_btn.hidden = self.share_btn.hidden = not done
         if done:
             self.save_btn.frame = (p, y, half, 40)
             self.share_btn.frame = (2 * p + half, y, half, 40)
-            y += 40 + 8
+            y += 48
         self.scroll.content_size = (W, y + 260)  # room to scroll fields above the keyboard
 
     def refresh(self):
@@ -615,15 +587,15 @@ class DownloaderView(ui.View):
                 note = 'This stream has no sound, and there is no ffmpeg to add it. Pick a format without "no audio".'
             elif cur and cur['hls']:
                 note = 'HLS stream: saved as MPEG-TS data; some players and tagging won\'t handle it.'
-            elif cur and self.profile_key != 'video' and not cur['taggable']:
+            elif cur and self.prof.get('audio_only') and not cur['taggable']:
                 note = '.%s can\'t carry tags, cover%s. Pick an m4a format.' % (
-                    cur['ext'], ' or chapters' if self.profile_key == 'audiobook' else '')
-            elif cur and cur['kind'] == 'audio' and self.profile_key != 'video':
+                    cur['ext'], ' or chapters' if self.prof.get('m4b') else '')
+            elif cur and cur['kind'] == 'audio' and self.prof.get('audio_only'):
                 better = [o for o in self.audio if o['abr'] > cur['abr'] + 8 and not o['taggable']]
                 if better:
                     note = '%s is a little higher bitrate but can\'t hold tags%s; m4a chosen.' % (
                         better[0]['label'].split(' · ')[0] + ' ' + better[0]['label'].split(' · ')[1],
-                        '/chapters' if self.profile_key == 'audiobook' else '')
+                        '/chapters' if self.prof.get('m4b') else '')
             self.fmt_note.text = note
         busy = self.busy
         self.dl_btn.title = 'Cancel' if busy == 'download' else 'Download'
@@ -668,6 +640,7 @@ class DownloaderView(ui.View):
                 no_subprocesses()
             import yt_dlp  # verifies the wheel imports on this Python
             _log.info("yt-dlp %s imported", yt_dlp.version.__version__)
+            self._use_settings(load_settings())
             self.ytdlp_version = v
             self.set_status(msg or 'yt-dlp %s ready. Paste a link.' % v)
         except Exception as e:
@@ -677,6 +650,13 @@ class DownloaderView(ui.View):
             self.set_busy(None)
             if self.ytdlp_version and not update and URL_RE.search(self.url.text or ''):
                 self._fetch_main(False)
+
+    @on_main_thread
+    def _use_settings(self, cfg):
+        self.cfg = cfg
+        self.profile.segments = [p.get('label', n.title()) for n, p in cfg['profiles'].items()]
+        self.profile.selected_index = 0
+        self.refresh()
 
     # ---- link handling ----
     def on_paste(self, sender):
@@ -724,7 +704,9 @@ class DownloaderView(ui.View):
         self.set_status('Reading %s…' % url[:60])
         t0 = time.time()
         try:
-            with yt_dlp.YoutubeDL(dict(base_opts(), skip_download=True)) as y:
+            opts = dict(base_opts(), **site_opts(self.cfg, url))
+            opts['skip_download'] = True
+            with yt_dlp.YoutubeDL(opts) as y:
                 info = y.extract_info(url, download=False)
                 if info.get('_type') == 'playlist':
                     entries = [e for e in (info.get('entries') or []) if e]
@@ -758,12 +740,13 @@ class DownloaderView(ui.View):
     def _show(self, info, video, audio, thumb):
         self.info, self.video, self.audio, self.thumb_bytes = info, video, audio, thumb
         self.choice = {'video': default_choice(video, 'video'), 'audio': default_choice(audio, 'audio')}
-        prof, why = detect_profile(info, self.fetched_url or '')
-        if prof != 'video' and not audio:
-            prof, why = 'video', None  # nothing audio-only to work with
-        self.profile.selected_index = PROFILES.index(prof)
+        names = list(self.cfg['profiles'])
+        prof, why = detect_profile(self.cfg, info, self.fetched_url or '')
+        if prof not in names or (self.cfg['profiles'][prof].get('audio_only') and not audio):
+            prof, why = self.cfg.get('default_profile', names[0]), None  # nothing audio-only to work with
+        self.profile.selected_index = names.index(prof) if prof in names else 0
         self.profile_note.text = ('Auto: %s' % why) if why else ''
-        self.meta_defaults = dict((pk, default_meta(info, pk)) for pk in PROFILES)
+        self.meta_defaults = dict((n, default_meta(info, p)) for n, p in self.cfg['profiles'].items())
         if self.choice[self.mode_key] is None:  # this page only has the other kind
             other = 'audio' if self.mode_key == 'video' else 'video'
             if self.choice[other] is not None:
@@ -781,7 +764,7 @@ class DownloaderView(ui.View):
         meta = self.meta_defaults[self.profile_key]
         for k, tf in self.meta_fields.items():
             tf.text = meta.get(k, '')
-        self.name_default = default_name(meta, self.profile_key) if meta.get('title') else safe_name(info.get('id'))
+        self.name_default = default_name(meta, self.prof) if meta.get('title') else safe_name(info.get('id'))
         self.name_field.text = self.name_default
         self.set_progress(0)
         self.busy = None
@@ -809,7 +792,7 @@ class DownloaderView(ui.View):
                 if (tf.text or '') == (od.get(k) or ''):
                     tf.text = nd.get(k, '')
             if (self.name_field.text or '') == self.name_default:
-                self.name_default = default_name(nd, new) if nd.get('title') else self.name_default
+                self.name_default = default_name(nd, self.prof) if nd.get('title') else self.name_default
                 self.name_field.text = self.name_default
         self._shown_profile = new
         self.profile_note.text = ''
@@ -858,15 +841,16 @@ class DownloaderView(ui.View):
             tf.end_editing()
         prof = self.profile_key
         tagging = cur['taggable'] and self.meta_switch.value
-        shown = [k for k, _ in PROFILE_FIELDS[prof]]
-        book = prof == 'audiobook' and self.can_m4b
+        p = self.prof
+        shown = [f['key'] for f in p['fields']]
+        book = bool(p.get('m4b')) and self.can_m4b
         job = {
             'url': self.fetched_url, 'fmt': cur, 'name': safe_name(self.name_field.text or self.info.get('title')),
             'profile': prof,
             'tags': dict((k, self.meta_fields[k].text) for k in shown) if tagging else None,
             'cover': self.thumb_bytes if (tagging and self.cover_switch.value) else None,
-            'square': prof == 'music',
-            'kind': {'music': 'music', 'audiobook': 'audiobook'}.get(prof),
+            'square': bool(p.get('square_cover')),
+            'kind': p.get('media_kind') or None,
             'chapters': self.chapters if (book and self.ch_switch.value) else None,
             'm4b': book and self.m4b_switch.value,
         }
@@ -911,9 +895,10 @@ class DownloaderView(ui.View):
             except OSError:
                 pass
         fmt = job['fmt']
-        opts = dict(base_opts(), format=fmt['id'], progress_hooks=[self._progress],
-                    outtmpl={'default': os.path.join(tmp, '%(id)s.%(ext)s')},
-                    concurrent_fragment_downloads=4)
+        opts = dict(base_opts(), concurrent_fragment_downloads=4)
+        opts.update(site_opts(self.cfg, job['url']))  # per-site yt-dlp options from ytdl_sites.toml
+        opts.update(format=fmt['id'], progress_hooks=[self._progress],
+                    outtmpl={'default': os.path.join(tmp, '%(id)s.%(ext)s')})
         _log.info('download %s format %s (%s)', job['url'], fmt['id'], fmt['label'])
         try:
             with yt_dlp.YoutubeDL(opts) as y:

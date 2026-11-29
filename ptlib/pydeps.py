@@ -99,7 +99,8 @@ def pick_release(pypi_json, py=None):
     return best
 
 
-def _get(url):
+def fetch(url):
+    """GET url -> bytes."""
     req = urllib.request.Request(url, headers={'User-Agent': 'pockettools-pydeps'})
     with urllib.request.urlopen(req, timeout=TIMEOUT) as r:
         return r.read()
@@ -123,7 +124,7 @@ def install(pkg, progress=None):
     """Download the best wheel for this Python. Returns (version, changed)."""
     say = progress or (lambda s: None)
     say('Checking PyPI for %s…' % pkg)
-    meta = json.loads(_get('https://pypi.org/pypi/%s/json' % pkg).decode('utf-8'))
+    meta = json.loads(fetch('https://pypi.org/pypi/%s/json' % pkg).decode('utf-8'))
     pick = pick_release(meta)
     if pick is None:
         raise RuntimeError('no %s release supports Python %d.%d' % ((pkg,) + sys.version_info[:2]))
@@ -134,7 +135,7 @@ def install(pkg, progress=None):
         activate(pkg)
         return version, False
     say('Downloading %s %s (%.1f MB)…' % (pkg, version, f.get('size', 0) / 1e6))
-    blob = _get(f['url'])
+    blob = fetch(f['url'])
     digest = hashlib.sha256(blob).hexdigest()
     if digest != f['digests']['sha256']:
         raise RuntimeError('%s download failed its SHA-256 check' % pkg)
