@@ -10,7 +10,11 @@ import os
 
 TAGGABLE = ('m4a', 'mp4', 'm4v', 'mov', 'm4b', 'mp3', 'ogg', 'oga', 'opus', 'flac')
 
-FIELDS = ('title', 'artist', 'album', 'date', 'genre', 'track', 'comment')
+FIELDS = ('title', 'artist', 'album', 'album_artist', 'date', 'genre', 'track', 'disc', 'narrator',
+          'description', 'comment')
+
+# iTunes media kind (MP4 'stik'): how Apple apps file the item.
+KINDS = {'music': 1, 'audiobook': 2, 'music_video': 6, 'movie': 9}
 
 
 def supported(ext):
@@ -25,21 +29,26 @@ def _image_kind(data):
     return None
 
 
-def to_cover(data):
-    """Cover art must be JPEG or PNG; convert anything else (webp) with PIL."""
+def to_cover(data, square=False):
+    """Cover art must be JPEG or PNG; convert anything else (webp) with PIL.
+    square=True centre-crops (YouTube Music art arrives letterboxed in 16:9)."""
     if not data:
         return None
-    if _image_kind(data):
+    if _image_kind(data) and not square:
         return data
     try:
         import io
         from PIL import Image
         im = Image.open(io.BytesIO(data)).convert('RGB')
+        if square and im.width != im.height:
+            side = min(im.size)
+            left, top = (im.width - side) // 2, (im.height - side) // 2
+            im = im.crop((left, top, left + side, top + side))
         out = io.BytesIO()
         im.save(out, 'JPEG', quality=90)
         return out.getvalue()
     except Exception:
-        return None
+        return data if _image_kind(data) else None
 
 
 def _track(v):
@@ -49,16 +58,17 @@ def _track(v):
         return None
 
 
-def write(path, tags, cover=None):
-    """tags: dict with any of FIELDS (empty values skipped). cover: image bytes."""
+def write(path, tags, cover=None, kind=None):
+    """tags: dict with any of FIELDS (empty values skipped). cover: image bytes.
+    kind: a KINDS key (MP4 only; 'audiobook' makes Apple Books treat it as one)."""
     ext = os.path.splitext(path)[1].lower().lstrip('.')
     if not supported(ext):
         raise ValueError('.%s files cannot be tagged' % ext)
     tags = dict((k, str(v).strip()) for k, v in tags.items() if k in FIELDS and v not in (None, ''))
     tags = dict((k, v) for k, v in tags.items() if v)
-    cover = to_cover(cover)
+    cover = to_cover(cover) if cover else None
     if ext in ('m4a', 'mp4', 'm4v', 'mov', 'm4b'):
-        _mp4(path, tags, cover)
+        _mp4(path, tags, cover, kind)
     elif ext == 'mp3':
         _mp3(path, tags, cover)
     elif ext == 'flac':
@@ -67,21 +77,29 @@ def write(path, tags, cover=None):
         _ogg(path, tags, cover)
 
 
-def _mp4(path, tags, cover):
+def _mp4(path, tags, cover, kind=None):
     from mutagen.mp4 import MP4, MP4Cover
     f = MP4(path)
     if f.tags is None:
         f.add_tags()
     keys = {'title': '\xa9nam', 'artist': '\xa9ART', 'album': '\xa9alb', 'date': '\xa9day',
-            'genre': '\xa9gen', 'comment': '\xa9cmt'}
+            'genre': '\xa9gen', 'comment': '\xa9cmt', 'album_artist': 'aART', 'narrator': '\xa9wrt',
+            'description': 'desc'}
     for k, atom in keys.items():
         if k in tags:
             f.tags[atom] = [tags[k]]
-    if 'artist' in tags:
+    if 'description' in tags:
+        f.tags['ldes'] = [tags['description']]
+    if 'artist' in tags and 'album_artist' not in tags:
         f.tags['aART'] = [tags['artist']]
     n = _track(tags.get('track'))
     if n:
         f.tags['trkn'] = [(n, 0)]
+    d = _track(tags.get('disc'))
+    if d:
+        f.tags['disk'] = [(d, 0)]
+    if kind in KINDS:
+        f.tags['stik'] = [KINDS[kind]]
     if cover:
         fmt = MP4Cover.FORMAT_PNG if _image_kind(cover) == 'png' else MP4Cover.FORMAT_JPEG
         f.tags['covr'] = [MP4Cover(cover, imageformat=fmt)]
@@ -89,17 +107,23 @@ def _mp4(path, tags, cover):
 
 
 def _mp3(path, tags, cover):
-    from mutagen.id3 import ID3, ID3NoHeaderError, TIT2, TPE1, TALB, TDRC, TCON, TRCK, COMM, APIC
+    from mutagen.id3 import ID3, ID3NoHeaderError, TIT2, TPE1, TPE2, TALB, TDRC, TCON, TRCK, TPOS, TCOM, COMM, APIC
     try:
         f = ID3(path)
     except ID3NoHeaderError:
         f = ID3()
-    frames = {'title': TIT2, 'artist': TPE1, 'album': TALB, 'date': TDRC, 'genre': TCON, 'track': TRCK}
+    frames = {'title': TIT2, 'artist': TPE1, 'album': TALB, 'date': TDRC, 'genre': TCON, 'track': TRCK,
+              'album_artist': TPE2, 'disc': TPOS, 'narrator': TCOM}
     for k, cls in frames.items():
         if k in tags:
             f.setall(cls.__name__, [cls(encoding=3, text=tags[k])])
+    comms = []
     if 'comment' in tags:
-        f.setall('COMM', [COMM(encoding=3, lang='eng', desc='', text=tags['comment'])])
+        comms.append(COMM(encoding=3, lang='eng', desc='', text=tags['comment']))
+    if 'description' in tags:
+        comms.append(COMM(encoding=3, lang='eng', desc='Description', text=tags['description']))
+    if comms:
+        f.setall('COMM', comms)
     if cover:
         mime = 'image/png' if _image_kind(cover) == 'png' else 'image/jpeg'
         f.setall('APIC', [APIC(encoding=3, mime=mime, type=3, desc='Cover', data=cover)])
@@ -107,7 +131,8 @@ def _mp3(path, tags, cover):
 
 
 _VORBIS = {'title': 'title', 'artist': 'artist', 'album': 'album', 'date': 'date', 'genre': 'genre',
-           'track': 'tracknumber', 'comment': 'comment'}
+           'track': 'tracknumber', 'comment': 'comment', 'album_artist': 'albumartist',
+           'disc': 'discnumber', 'narrator': 'composer', 'description': 'description'}
 
 
 def _picture(cover):
