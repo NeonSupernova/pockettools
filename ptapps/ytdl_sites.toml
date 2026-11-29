@@ -10,6 +10,13 @@ default_profile = "video"
 # host:    matches the link's host or any subdomain of it
 # profile: one of the profiles below (optional)
 # ytdlp:   extra yt-dlp options for this site (optional; merged from every matching rule)
+# resolve: regex for share/short links yt-dlp can't read; they're followed to the real page first
+# target:  regex a followed link must match to count as the real page
+
+[[site]]
+host = ["facebook.com", "fb.watch"]
+resolve = '/share/|fb\.watch/'
+target = '/videos/|/reel/|/watch/?\?|[?&](v|story_fbid|video_id)=|/posts/|/permalink'
 
 [[site]]
 host = ["music.youtube.com"]
