@@ -16,6 +16,9 @@ import shutil
 import sys
 import threading
 import time
+import html
+import urllib.error
+import urllib.parse
 import urllib.request
 
 import ui
@@ -170,6 +173,69 @@ def site_rules(cfg, url):
 
 def site_opts(cfg, url):
     return dict(kv for r in site_rules(cfg, url) for kv in r.get('ytdlp', {}).items())
+
+
+BROWSER_UAS = (  # tried in order when following short links
+    'Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) '
+    'Version/18.1 Mobile/15E148 Safari/604.1',
+    'facebookexternalhit/1.1 (+http://www.facebook.com/externalhit_uatext.php)',  # gets og: tags, no login wall
+)
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *a, **k):
+        return None  # surface each 3xx so its Location can be inspected
+
+
+def _peek(url, ua):
+    """(redirect target or None, page text or '') for one request, redirects not followed."""
+    req = urllib.request.Request(url, headers={'User-Agent': ua, 'Accept': 'text/html,*/*',
+                                               'Accept-Language': 'en-US,en;q=0.9'})
+    try:
+        with urllib.request.build_opener(_NoRedirect).open(req, timeout=15) as r:
+            return None, r.read(768 * 1024).decode('utf-8', 'replace')
+    except urllib.error.HTTPError as e:
+        loc = e.headers.get('Location')
+        return (urllib.parse.urljoin(url, loc) if loc else None), ''
+
+
+def resolve_link(cfg, url):
+    """Turn a share/short link into the page URL yt-dlp understands, per [[site]] `resolve`
+    rules: follow redirects one by one, unwrap login?next=..., or read og:url/canonical.
+    Returns url unchanged when no rule applies or nothing better is found."""
+    rule = next((r for r in site_rules(cfg, url) if r.get('resolve') and re.search(r['resolve'], url)), None)
+    if rule is None:
+        return url
+    good = re.compile(rule.get('target', '.'))
+    for ua in BROWSER_UAS:
+        cur, seen = url, set()
+        for _ in range(8):
+            if cur in seen:
+                break
+            seen.add(cur)
+            try:
+                loc, page = _peek(cur, ua)
+            except Exception as e:
+                _log.info('resolve %s: %s', cur, e)
+                break
+            if loc:
+                nxt = urllib.parse.parse_qs(urllib.parse.urlparse(loc).query).get('next', [''])[0]
+                if nxt.startswith('http'):
+                    loc = nxt  # login wall: the page it wanted to show
+                _log.info('resolve: %s -> %s', cur[:90], loc[:120])
+                if good.search(loc):
+                    return loc
+                cur = loc
+                continue
+            for pat in (r'<meta[^>]+property=["\']og:url["\'][^>]+content=["\']([^"\']+)',
+                        r'<link[^>]+rel=["\']canonical["\'][^>]+href=["\']([^"\']+)'):
+                m = re.search(pat, page)
+                if m and good.search(html.unescape(m.group(1))):
+                    _log.info('resolve: %s page names %s', cur[:90], m.group(1)[:120])
+                    return html.unescape(m.group(1))
+            break
+    _log.info('resolve: no better URL found for %s', url)
+    return url
 
 
 def detect_profile(cfg, info, url=''):
@@ -340,6 +406,7 @@ class DownloaderView(ui.View):
         self.background_color = theme.BG
         self.info = None
         self.fetched_url = None
+        self.page_url = None      # fetched_url after following share/short links
         self.video, self.audio = [], []
         self.choice = {'video': None, 'audio': None}
         self.thumb_bytes = None
@@ -704,6 +771,10 @@ class DownloaderView(ui.View):
         self.set_status('Reading %s…' % url[:60])
         t0 = time.time()
         try:
+            page = resolve_link(self.cfg, url)
+            if page != url:
+                self.set_status('Following share link → %s' % page[:60])
+            url = self.page_url = page
             opts = dict(base_opts(), **site_opts(self.cfg, url))
             opts['skip_download'] = True
             with yt_dlp.YoutubeDL(opts) as y:
@@ -717,9 +788,13 @@ class DownloaderView(ui.View):
                         info = y.extract_info(info['url'], download=False)
                 info = y.sanitize_info(info)
         except Exception as e:
-            _log.warning('fetch failed for %s: %s', url, _clean_error(e))
+            msg = _clean_error(e)
+            _log.warning('fetch failed for %s: %s', url, msg)
             self.fetched_url = None
-            self.set_status('Couldn\'t read that link: %s' % _clean_error(e)[:240], theme.RED)
+            if re.search(r'/login\b|login required|log in', msg, re.I):
+                msg = ('%s wants a login for this link: the post isn\'t public, or the site refused an '
+                       'anonymous visit.' % (_host(url).replace('www.', '') or 'The site'))
+            self.set_status('Couldn\'t read that link: %s' % msg[:240], theme.RED)
             self.set_busy(None)
             return
         video, audio = split_formats(info)
@@ -741,7 +816,7 @@ class DownloaderView(ui.View):
         self.info, self.video, self.audio, self.thumb_bytes = info, video, audio, thumb
         self.choice = {'video': default_choice(video, 'video'), 'audio': default_choice(audio, 'audio')}
         names = list(self.cfg['profiles'])
-        prof, why = detect_profile(self.cfg, info, self.fetched_url or '')
+        prof, why = detect_profile(self.cfg, info, self.page_url or self.fetched_url or '')
         if prof not in names or (self.cfg['profiles'][prof].get('audio_only') and not audio):
             prof, why = self.cfg.get('default_profile', names[0]), None  # nothing audio-only to work with
         self.profile.selected_index = names.index(prof) if prof in names else 0
@@ -845,7 +920,7 @@ class DownloaderView(ui.View):
         shown = [f['key'] for f in p['fields']]
         book = bool(p.get('m4b')) and self.can_m4b
         job = {
-            'url': self.fetched_url, 'fmt': cur, 'name': safe_name(self.name_field.text or self.info.get('title')),
+            'url': self.page_url or self.fetched_url, 'fmt': cur, 'name': safe_name(self.name_field.text or self.info.get('title')),
             'profile': prof,
             'tags': dict((k, self.meta_fields[k].text) for k in shown) if tagging else None,
             'cover': self.thumb_bytes if (tagging and self.cover_switch.value) else None,
