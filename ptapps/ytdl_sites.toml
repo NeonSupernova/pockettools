@@ -1,0 +1,102 @@
+# Downloader settings: which profile a link gets, and what each profile does.
+#
+# Edit freely. To keep personal changes across updates, put them in
+# data/ytdl/sites.toml instead (same layout, any subset): its [[site]] rules
+# are tried first, and its [profiles.*] / [detect.*] keys override these.
+
+default_profile = "video"
+
+# ---- Site rules: tried in order, first match with a `profile` wins. ----
+# host:    matches the link's host or any subdomain of it
+# profile: one of the profiles below (optional)
+# ytdlp:   extra yt-dlp options for this site (optional; merged from every matching rule)
+
+[[site]]
+host = ["music.youtube.com"]
+profile = "music"
+
+[[site]]
+host = ["soundcloud.com", "bandcamp.com"]
+profile = "music"
+
+[[site]]
+host = ["librivox.org"]
+profile = "audiobook"
+
+# ---- Content checks, used when no site rule picked a profile. ----
+
+[detect.audiobook]
+words = 'audio ?book|unabridged|narrated by|full book|livre audio|h(ö|oe)rbuch'
+min_minutes = 90      # ...or at least this long
+min_chapters = 3      # ...with at least this many chapters
+
+[detect.music]
+needs = ["track", "artist|artists"]   # page data that marks a music track ('|' = any of)
+
+# ---- Profiles, shown in this order. ----
+# audio_only:   pick from audio streams only
+# media_kind:   Apple media kind written to MP4 files ("music", "audiobook", "movie", or "")
+# square_cover: centre-crop the thumbnail to a square
+# m4b:          offer .m4b with the page's chapters
+# name:         default file name; {field} = a field value
+# fields:       tags shown and written, in order. Each field:
+#   key    tag name (title, artist, album, album_artist, date, genre, track, disc,
+#          narrator, description, comment)
+#   label  shown above the box
+#   from   page keys to try in order; lists are joined with ", "
+#          (_year = release/upload year, _url = page link)
+#   first  take only the first item of a list
+#   value  fixed text instead of `from`
+#   pattern  regex; the first group is used (e.g. "Narrated by X")
+#   strip  regex removed from the value
+#   max    maximum length
+#   half   show beside the next half-width field
+
+[profiles.video]
+label = "Video"
+audio_only = false
+media_kind = ""
+square_cover = false
+m4b = false
+name = "{title}"
+fields = [
+  { key = "title",   label = "Title",   from = ["title", "track"] },
+  { key = "artist",  label = "Channel", from = ["uploader", "channel", "creator"] },
+  { key = "date",    label = "Year",    from = ["_year"] },
+  { key = "comment", label = "Comment", from = ["_url"] },
+]
+
+[profiles.music]
+label = "Music"
+audio_only = true
+media_kind = "music"
+square_cover = true
+m4b = false
+name = "{artist} - {title}"
+fields = [
+  { key = "title",        label = "Title",        from = ["track", "title"] },
+  { key = "artist",       label = "Artist",       from = ["artists", "artist", "uploader", "channel"] },
+  { key = "album",        label = "Album",        from = ["album"] },
+  { key = "album_artist", label = "Album artist", from = ["album_artists", "album_artist", "artists", "artist"], first = true },
+  { key = "date",         label = "Year",         from = ["release_year", "_year"], half = true },
+  { key = "genre",        label = "Genre",        from = ["genres", "genre", "categories"], first = true, half = true },
+  { key = "track",        label = "Track #",      from = ["track_number"], half = true },
+  { key = "disc",         label = "Disc #",       from = ["disc_number"], half = true },
+  { key = "comment",      label = "Comment",      from = ["_url"] },
+]
+
+[profiles.audiobook]
+label = "Audiobook"
+audio_only = true
+media_kind = "audiobook"
+square_cover = false
+m4b = true
+name = "{artist} - {title}"
+fields = [
+  { key = "title",       label = "Title",       from = ["album", "title"], strip = '\s*[\(\[]?(full )?(audio ?book|unabridged)[\)\]]?\s*' },
+  { key = "artist",      label = "Author",      from = ["artists", "artist", "uploader", "channel"] },
+  { key = "narrator",    label = "Narrator",    from = ["description"], pattern = 'narrated by[:\s]+([^\n,.|]+)' },
+  { key = "date",        label = "Year",        from = ["release_year", "_year"], half = true },
+  { key = "genre",       label = "Genre",       value = "Audiobook", half = true },
+  { key = "description", label = "Description", from = ["description"], max = 4000 },
+]

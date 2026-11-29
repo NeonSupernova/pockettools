@@ -16,6 +16,8 @@ Flow (runs in a background thread on launch, or on demand):
    new version takes effect on the next launch.
 
 data/ is never touched. Set AUTO_UPDATE = False in launcher.py to pin a version.
+The set of copied file types is recorded too; when it grows, the current
+commit is fetched again so the newly allowed files arrive.
 """
 import io
 import logging
@@ -31,7 +33,7 @@ REPO = 'NeonSupernova/pockettools'
 BRANCH = 'main'
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 STATE_APP = 'update'
-ALLOWED_EXT = ('.py', '.md', '.txt', '.json')
+ALLOWED_EXT = ('.py', '.md', '.txt', '.json', '.toml')
 MAX_FILE = 512 * 1024
 MAX_TOTAL = 8 * 1024 * 1024
 TIMEOUT = 6
@@ -144,8 +146,11 @@ def check(force=False):
     """Returns (status, detail). status: 'updated' | 'current' | 'error'."""
     st = _state()
     try:
-        sha, etag = remote_head(None if force else st.get('etag'))
-        if sha is None or (sha == st.get('sha') and not force):
+        # An install made by an older updater may lack file types added to ALLOWED_EXT
+        # since (e.g. .toml): fetch the same commit again so they arrive.
+        stale = st.get('exts') != list(ALLOWED_EXT)
+        sha, etag = remote_head(None if (force or stale) else st.get('etag'))
+        if sha is None or (sha == st.get('sha') and not force and not stale):
             if etag:
                 st['etag'] = etag
                 _save_state(st)
@@ -154,7 +159,7 @@ def check(force=False):
         _log.info('update %s -> %s', (st.get('sha') or 'none')[:7], sha[:7])
         files = _unpack(_download(sha))
         _apply(files, st.get('manifest', []))
-        _save_state({'sha': sha, 'etag': etag, 'manifest': sorted(files)})
+        _save_state({'sha': sha, 'etag': etag, 'manifest': sorted(files), 'exts': list(ALLOWED_EXT)})
         _log.info('applied %s (%d files)', sha[:7], len(files))
         return 'updated', sha[:7]
     except UpdateError as e:
