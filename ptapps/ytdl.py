@@ -96,7 +96,9 @@ def split_formats(info):
         size = _size(f, dur)
         o = {'id': str(f['format_id']), 'ext': ext, 'kind': kind, 'size': size, 'hls': hls,
              'taggable': mediatags.supported(ext) and not hls, 'height': f.get('height') or 0,
-             'abr': f.get('abr') or f.get('tbr') or 0, 'tbr': f.get('tbr') or 0}
+             'abr': f.get('abr') or f.get('tbr') or 0, 'tbr': f.get('tbr') or 0,
+             'lang': f.get('language') if kind != 'video' else None,  # audio track language
+             'lang_pref': f.get('language_preference') or 0}       # yt-dlp: 10 original, 5 default
         if kind == 'audio':
             bits = [ext, _codec(f.get('acodec')), '%d kbps' % o['abr'] if o['abr'] else None]
         else:
@@ -130,6 +132,59 @@ def default_choice(options, mode):
         if o['ext'] == 'mp4' and not o['hls']:
             return o
     return (muxed or options)[0]
+
+
+LANG_NAMES = {
+    'ar': 'Arabic', 'bn': 'Bengali', 'cs': 'Czech', 'da': 'Danish', 'de': 'German', 'el': 'Greek',
+    'en': 'English', 'es': 'Spanish', 'fa': 'Persian', 'fi': 'Finnish', 'fr': 'French', 'he': 'Hebrew',
+    'hi': 'Hindi', 'hu': 'Hungarian', 'id': 'Indonesian', 'it': 'Italian', 'ja': 'Japanese', 'ko': 'Korean',
+    'ml': 'Malayalam', 'nl': 'Dutch', 'no': 'Norwegian', 'pl': 'Polish', 'pt': 'Portuguese', 'ro': 'Romanian',
+    'ru': 'Russian', 'sv': 'Swedish', 'ta': 'Tamil', 'te': 'Telugu', 'th': 'Thai', 'tr': 'Turkish',
+    'uk': 'Ukrainian', 'ur': 'Urdu', 'vi': 'Vietnamese', 'zh': 'Chinese',
+}
+
+
+def lang_label(code, pref=0):
+    """'es-US' -> 'Spanish (es-US)', plus original / YouTube-default / descriptive markers."""
+    parts = code.split('-')
+    base = LANG_NAMES.get(parts[0].lower(), parts[0])
+    region = [x for x in parts[1:] if x != 'desc']
+    name = '%s (%s)' % (base, code.replace('-desc', '')) if region else base
+    if 'desc' in parts:
+        name += ' · audio description'
+    if pref >= 10:
+        name += ' · original'
+    elif pref >= 5:
+        name += ' · YouTube default'
+    return name
+
+
+def languages(video, audio):
+    """[(code, label, preference)] of the page's audio languages, original first."""
+    best = {}
+    for o in video + audio:
+        if o.get('lang'):
+            best[o['lang']] = max(best.get(o['lang'], -99), o['lang_pref'])
+    return sorted(((c, lang_label(c, p), p) for c, p in best.items()), key=lambda t: (-t[2], t[1]))
+
+
+def lang_filter(options, code):
+    """Formats carrying that audio language (silent video and untagged formats always pass)."""
+    return [o for o in options if not code or not o.get('lang') or o['lang'] == code]
+
+
+def pick_language(langs, wanted):
+    """wanted: 'original', a code like 'es' / 'es-US', or None. Falls back to the original."""
+    if not langs:
+        return None
+    w = (wanted or 'original').lower()
+    if w != 'original':
+        for match in (lambda c: c.lower() == w,
+                      lambda c: c.split('-')[0].lower() == w.split('-')[0] and 'desc' not in c):
+            hit = [t for t in langs if match(t[0])]
+            if hit:
+                return hit[0][0]
+    return next((t[0] for t in langs if t[2] >= 10), langs[0][0])
 
 
 # ---- settings (ytdl_sites.toml) ----
@@ -457,6 +512,10 @@ class DownloaderView(ui.View):
         self.mode.action = self.on_mode
         self.meta_defaults = {}   # profile -> default field values for this page
         self.name_default = ''
+        self.lang_hdr = self._hdr('AUDIO LANGUAGE')
+        self.lang_btn = theme.button('', self.on_language, size=14, bold=False)
+        self.lang_btn.alignment = ui.ALIGN_LEFT
+        self.langs, self.lang = [], None
         self.fmt_hdr = self._hdr('FORMAT')
         self.fmt_btn = theme.button('', self.on_format, size=14, bold=False)
         self.fmt_btn.alignment = ui.ALIGN_LEFT
@@ -498,7 +557,7 @@ class DownloaderView(ui.View):
         self.save_btn = theme.button('Save again…', self.on_save_again, size=15)
         self.share_btn = theme.button('Share', self.on_share, size=15)
         for v in ([self.thumb, self.title_lbl, self.sub_lbl, self.profile, self.profile_note, self.mode,
-                   self.fmt_hdr, self.fmt_btn, self.fmt_note,
+                   self.lang_hdr, self.lang_btn, self.fmt_hdr, self.fmt_btn, self.fmt_note,
                    self.name_hdr, self.name_field, self.meta_hdr, self.meta_switch, self.meta_switch_lbl]
                   + [x for k in self.meta_fields for x in (self.meta_labels[k], self.meta_fields[k])]
                   + [self.cover_switch, self.cover_lbl, self.ch_switch, self.ch_lbl, self.ch_btn,
@@ -547,7 +606,7 @@ class DownloaderView(ui.View):
 
     @property
     def options(self):
-        return self.video if self.mode_key == 'video' else self.audio
+        return lang_filter(self.video if self.mode_key == 'video' else self.audio, self.lang)
 
     @property
     def current(self):
@@ -588,6 +647,11 @@ class DownloaderView(ui.View):
         if not self.mode.hidden:
             self.mode.frame = (p, y, inner, 30)
             y += 40
+        self.lang_hdr.hidden = self.lang_btn.hidden = len(self.langs) < 2
+        if not self.lang_btn.hidden:
+            self.lang_hdr.frame = (p + 2, y, inner, 14)
+            self.lang_btn.frame = (p, y + 16, inner, 40)
+            y += 60
         self.fmt_hdr.frame = (p + 2, y, inner, 14)
         self.fmt_btn.frame = (p, y + 16, inner, 40)
         y += 60
@@ -646,10 +710,15 @@ class DownloaderView(ui.View):
     def refresh(self):
         cur = self.current
         if self.info is not None:
-            self.fmt_btn.title = '  %s   ▾' % (cur['label'] if cur else 'No %s formats on this page' % self.mode_key)
+            self.fmt_btn.title = '  %s   ▾' % (cur['label'] if cur else 'No %s formats%s' % (
+                self.mode_key, ' in this language' if self.lang else ' on this page'))
+            self.lang_btn.title = '  %s   ▾' % next((n for c, n, _ in self.langs if c == self.lang), '')
             note = ''
             if cur is None and self.mode_key == 'audio' and self.video:
                 note = 'This site serves no separate audio. Choose Video.'
+            elif cur is None and self.mode_key == 'video' and self.lang:
+                note = ('No video comes with this audio language: the site only offers it as a separate audio '
+                        'track, and joining the two needs ffmpeg. Choose Audio only, or another language.')
             elif cur and cur['kind'] == 'video':
                 note = 'This stream has no sound, and there is no ffmpeg to add it. Pick a format without "no audio".'
             elif cur and cur['hls']:
@@ -658,7 +727,7 @@ class DownloaderView(ui.View):
                 note = '.%s can\'t carry tags, cover%s. Pick an m4a format.' % (
                     cur['ext'], ' or chapters' if self.prof.get('m4b') else '')
             elif cur and cur['kind'] == 'audio' and self.prof.get('audio_only'):
-                better = [o for o in self.audio if o['abr'] > cur['abr'] + 8 and not o['taggable']]
+                better = [o for o in lang_filter(self.audio, self.lang) if o['abr'] > cur['abr'] + 8 and not o['taggable']]
                 if better:
                     note = '%s is a little higher bitrate but can\'t hold tags%s; m4a chosen.' % (
                         better[0]['label'].split(' · ')[0] + ' ' + better[0]['label'].split(' · ')[1],
@@ -814,7 +883,10 @@ class DownloaderView(ui.View):
     @on_main_thread
     def _show(self, info, video, audio, thumb):
         self.info, self.video, self.audio, self.thumb_bytes = info, video, audio, thumb
-        self.choice = {'video': default_choice(video, 'video'), 'audio': default_choice(audio, 'audio')}
+        self.langs = languages(video, audio)
+        wanted = (storage.load(APP, 'prefs.json', {}) or {}).get('lang') or self.cfg.get('audio_language')
+        self.lang = pick_language(self.langs, wanted) if len(self.langs) > 1 else None
+        self._choose_defaults()
         names = list(self.cfg['profiles'])
         prof, why = detect_profile(self.cfg, info, self.page_url or self.fetched_url or '')
         if prof not in names or (self.cfg['profiles'][prof].get('audio_only') and not audio):
@@ -878,6 +950,30 @@ class DownloaderView(ui.View):
         lines = chapter_lines(self.chapters)
         if lines:
             dialogs.list_dialog('%d chapters' % len(lines), lines)
+
+    def _choose_defaults(self):
+        self.choice = dict((m, default_choice(lang_filter(lst, self.lang), m))
+                           for m, lst in (('video', self.video), ('audio', self.audio)))
+        v = self.choice['video']
+        if v and v['kind'] == 'video' and any(o['kind'] == 'muxed' for o in self.video):
+            self.choice['video'] = None  # never default to a silent stream just because of the language
+
+    @log.bg
+    def on_language(self, sender):
+        labels = [('✓ ' if c == self.lang else '') + name for c, name, _ in self.langs]
+        pick = dialogs.list_dialog('Audio language', labels)
+        if pick is not None:
+            self._set_language(self.langs[labels.index(pick)])
+
+    @on_main_thread
+    def _set_language(self, lang):
+        code, _, pref = lang
+        self.lang = code
+        prefs = storage.load(APP, 'prefs.json', {}) or {}
+        prefs['lang'] = 'original' if pref >= 10 else code  # remembered for the next link
+        storage.save(APP, 'prefs.json', prefs)
+        self._choose_defaults()
+        self.refresh()
 
     def on_mode(self, sender):
         prefs = storage.load(APP, 'prefs.json', {}) or {}

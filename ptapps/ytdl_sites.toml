@@ -6,6 +6,10 @@
 
 default_profile = "video"
 
+# Audio track language when a video has several (dubs, auto-dubs, audio description):
+# "original", or a code like "en", "es", "pt-BR". Picking one in the app remembers it instead.
+audio_language = "original"
+
 # ---- Site rules: tried in order, first match with a `profile` wins. ----
 # host:    matches the link's host or any subdomain of it
 # profile: one of the profiles below (optional)
