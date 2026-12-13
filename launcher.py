@@ -55,6 +55,7 @@ APPS = [
     ('classify', 'Classify', 'ptapps.classify', 'On-device image labels and object detection'),
     ('tag', 'Tagger', 'ptapps.tagger', 'Camera: box objects, tag them, save a labelled library'),
     ('elec', 'Electrical', 'ptapps.electric', 'Wire gauge (drop + ampacity), fuse, Ohm\'s law, clamp meter'),
+    ('chess', 'Chess Clock', 'ptapps.chessclock', 'Two players, one phone: presets, increment/delay, handicaps'),
     ('dl', 'Downloader', 'ptapps.ytdl', 'yt-dlp: video, music (full tags) and .m4b audiobooks with chapters'),
 ]
 
