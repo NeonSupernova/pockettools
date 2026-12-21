@@ -23,6 +23,7 @@ Data: data/omnitwin/<id>.json, photos in data/omnitwin/<id>/.
 import json
 import math
 import os
+import re
 import threading
 import time
 
@@ -935,6 +936,7 @@ class SurveyView(_GridScreen):
         self.ticks = 0
         self.errors = {}
         self.logged = set()
+        self.last_logged = {}
         self.shown = False          # set by the first tick, which only runs on screen
         self.offscreen_checks = 0
         self.ar_status = 'not started' if self.ar is not None else ''
@@ -1023,6 +1025,13 @@ class SurveyView(_GridScreen):
         self.guide.text = ('Suggested %s: ' % twin.cell_name(cell) if cell else '') + msg
 
     # ---- live loop ----
+    def _log_change(self, key, value, message):
+        """Log AR progress only when it changes, so the uploaded log tells the story of a scan."""
+        if self.last_logged.get(key) != value:
+            self.last_logged[key] = value
+            if value not in ('', None):
+                _log.info(message)
+
     def _stage(self, name, fn):
         """Run one part of the loop; a failure there must not stop the others. Each distinct
         error is logged once (with traceback) and shown on screen."""
@@ -1047,6 +1056,7 @@ class SurveyView(_GridScreen):
         self.shown = True  # update() only runs while this view is on screen
         if self.ar is not None:
             self._stage('AR', self._ar_tick)
+        self._log_change('status', re.sub(r'\d+', 'N', self.ar_status), 'AR status: %s' % self.ar_status)
         if self.sampler is not None:
             self._stage('sampling', self._sample_tick)
         self._stage('readout', self._readout)
@@ -1128,6 +1138,9 @@ class SurveyView(_GridScreen):
             self.canvas.set_needs_display()
         if self.ticks % 10 == 0 and self.mode in ('scan', 'align'):
             planes = ar.planes()
+            v = sum(1 for p in planes if p['align'] == 'v')
+            self._log_change('planes', (v, len(planes) - v), 'AR planes: %d vertical, %d horizontal' % (
+                v, len(planes) - v))
             if self.mode == 'scan':
                 self._scan_update(planes)
             else:
@@ -1138,6 +1151,9 @@ class SurveyView(_GridScreen):
         if room is None or room['w'] < 0.5 or room['d'] < 0.5:
             return
         self.room = room
+        walls = sum(1 for w in room['walls'] if w['side'] != 'inner')
+        self._log_change('room', (walls, round(room['w'], 1), round(room['d'], 1)),
+                         'AR room: %.1f x %.1f m, %d walls, sides %s' % (room['w'], room['d'], walls, room['sides']))
         sp, cm = self.space, self.space['cell']
         sp['w'], sp['d'] = room['w'], room['d']
         sp['cols'], sp['rows'] = max(1, int(math.ceil(room['w'] / cm))), max(1, int(math.ceil(room['d'] / cm)))
@@ -1151,6 +1167,8 @@ class SurveyView(_GridScreen):
 
     def _align_update(self, planes):
         reg = roomgeo.register(self.space['geo'], planes)
+        self._log_change('align', (reg['confidence'], len(reg['candidates'])), 'AR align: %s, %d candidate(s): %s' % (
+            reg['confidence'], len(reg['candidates']), reg['note']))
         self.cands = reg['candidates']
         self.cand_i = min(self.cand_i, max(0, len(self.cands) - 1))
         if self.cands:
