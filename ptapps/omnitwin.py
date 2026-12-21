@@ -872,10 +872,12 @@ def geometry_line(s):
         return 'Geometry: grid entered by hand (no walls measured).'
     seen = [k for k, v in g['sides'].items() if v == 'measured']
     est = [k for k, v in g['sides'].items() if v == 'estimated']
+    corners = 'marked corners' in g.get('source', '')
     bits = ['Geometry from ARKit: %.2f × %.2f m' % (g['w'], g['d']),
-            'walls measured on %s' % (', '.join(seen) or 'no side')]
+            'walls measured on %s%s' % (', '.join(seen) or 'no side', ' (marked corners)' if corners else '')]
     if est:
-        bits.append('%s only estimated from the floor' % ', '.join(est))
+        bits.append('%s only estimated%s' % (', '.join(est), ' (assumed rectangular)' if corners else
+                                             ' from the floor'))
     if g.get('height'):
         bits.append('ceiling %.2f m' % g['height'])
     if g.get('floor_area'):
@@ -883,12 +885,42 @@ def geometry_line(s):
     return ' · '.join(bits)
 
 
+class Crosshair(ui.View):
+    """A + over the middle of the camera view, and what it points at."""
+
+    def __init__(self):
+        super().__init__()
+        self.touch_enabled = False
+        self.background_color = None
+        self.ok = False
+        self.text = ''
+
+    def draw(self):
+        cx, cy = self.width / 2.0, self.height / 2.0
+        col = C['ok'] if self.ok else C['warn']
+        for w, c in ((4, (0, 0, 0, 0.5)), (2, col)):
+            ui.set_color(c)
+            p = ui.Path()
+            p.line_width = w
+            p.move_to(cx - 14, cy)
+            p.line_to(cx + 14, cy)
+            p.move_to(cx, cy - 14)
+            p.line_to(cx, cy + 14)
+            p.stroke()
+        if self.text:
+            r = (4, cy + 18, self.width - 8, 18)
+            ui.set_color((0, 0, 0, 0.55))
+            ui.Path.rounded_rect(self.width / 2.0 - 110, cy + 17, 220, 20, 6).fill()
+            ui.draw_string(self.text, rect=r, font=(theme.MONO, 11), color=col, alignment=ui.ALIGN_CENTER)
+
+
 # ---- survey ----
 @log.instrument
 class SurveyView(_GridScreen):
     """Guided sampling. Modes:
     grid  - no AR: tap the cell you stand on.
-    scan  - new space from AR: walls and floor are detected live; 'Use this room' fixes the grid.
+    scan  - new space from AR: walls come from marked floor corners and from ARKit's planes
+            when it finds any; 'Use this room' fixes the grid.
     align - saved room, new AR session: propose where you are, you confirm (or align at A1).
     track - AR pose known in room coordinates: your cell is selected automatically."""
 
@@ -933,6 +965,12 @@ class SurveyView(_GridScreen):
         self.room = None            # live room from the scan
         self.cands, self.cand_i = [], 0
         self.track = 'off'
+        self.track_reason = ''
+        self.corners = []           # floor corners marked this session, AR world (x, z)
+        self.floor_y = None         # lowest floor height seen this session (ARKit drops planes)
+        self.seen_planes = {}       # every plane ARKit reported this session, latest shape
+        self.aim = (None, '')
+        self.hit_broken = False
         self.ticks = 0
         self.errors = {}
         self.logged = set()
@@ -955,9 +993,15 @@ class SurveyView(_GridScreen):
         self.yes_btn = _btn('Yes, I am here', self.on_yes, fg=C['bg'], bg=C['ok'], size=14)
         self.next_btn = _btn('Other place', self.on_next, size=14)
         self.a1_btn = _btn('Align at A1', self.on_a1, size=14)
+        self.mark_btn = _btn('Mark corner', self.on_mark, fg=C['bg'], bg=C['geo'], size=15)
+        self.undo_btn = _btn('Undo', self.on_undo, size=14)
+        self.use_btn = _btn('Use room', self.on_sample, size=14)
+        self.cross = Crosshair()
         for v in (self.info_btn, self.live, self.guide, self.sample_btn, self.photo_btn, self.finish_btn,
-                  self.yes_btn, self.next_btn, self.a1_btn):
+                  self.yes_btn, self.next_btn, self.a1_btn, self.mark_btn, self.undo_btn, self.use_btn):
             self.add_subview(v)
+        if self.ar_host is not None:
+            self.add_subview(self.cross)  # added after the camera host, so it draws on top
         self.ticker = Ticker(0.1, self.tick, self)
         self.ticker.start()
         _surveys.add(self)
@@ -976,6 +1020,7 @@ class SurveyView(_GridScreen):
         if self.ar_host is not None:
             ah = max(120, H * 0.26)
             self.ar_host.frame = (p, y, W - 2 * p, ah)
+            self.cross.frame = self.ar_host.frame
             y += ah + p
         bottom = 3 * p + 48 + 40
         gh = max(130, min(W - 2 * p, H - y - bottom - 82))
@@ -992,23 +1037,50 @@ class SurveyView(_GridScreen):
         half = (W - 3 * p) / 2.0
         self.photo_btn.frame = (p, H - p - 40, half, 40)
         self.finish_btn.frame = (2 * p + half, H - p - 40, half, 40)
+        if self.mode == 'scan':     # [Mark corner     ][Undo][Use room]
+            u = (W - 4 * p) * 0.2
+            self.mark_btn.frame = (p, by, W - 4 * p - 2.5 * u, 48)
+            self.undo_btn.frame = (W - 2 * p - 2.5 * u - p, by, u, 48)
+            self.use_btn.frame = (W - p - 1.5 * u, by, 1.5 * u, 48)
+        else:                       # align: corners help find the saved room; Photo is not needed yet
+            self.mark_btn.frame = (p, H - p - 40, half * 0.68, 40)
+            self.undo_btn.frame = (p + half * 0.68 + p / 2.0, H - p - 40, half * 0.32 - p / 2.0, 40)
 
     def _set_mode(self, mode):
         self.mode = mode
         aligning = mode == 'align'
         for b in (self.yes_btn, self.next_btn, self.a1_btn):
             b.hidden = not aligning
-        self.sample_btn.hidden = aligning
+        self.sample_btn.hidden = aligning or mode == 'scan'
+        corners = mode in ('scan', 'align')
+        self.mark_btn.hidden = self.undo_btn.hidden = not corners
+        self.use_btn.hidden = mode != 'scan'
+        self.photo_btn.hidden = aligning
+        self.cross.hidden = not corners
+        self._corner_titles()
         if mode == 'scan':
-            self.sample_btn.title = 'Walk the room: point the camera at every wall'
-            self.guide.text = 'Scanning: walls and floor appear on the grid as ARKit finds them.'
+            self.guide.text = ('Aim the + at a floor corner and tap Mark corner; go round the room in order. '
+                               'Walls ARKit finds by itself are added too.')
         elif mode == 'align':
-            self.guide.text = 'Look around at two walls that meet, so the saved room can be found again.'
+            self.guide.text = ('Find the saved room: look at two walls that meet, or mark 3 floor corners '
+                               'the first scan had.')
         elif mode == 'track':
             self.sample_btn.title = 'Sample where you stand'
             self._suggest()
         else:
             self._suggest()
+        if self.width:
+            self.layout()
+
+    def _corner_titles(self):
+        n = len(self.corners)
+        self.mark_btn.title = 'Mark corner %d' % (n + 1) if self.mode == 'scan' else 'Corner %d' % (n + 1)
+        self.undo_btn.enabled = n > 0
+        if self.mode == 'scan':
+            walls = sum(1 for w in (self.room or {}).get('walls', []) if w['side'] != 'inner')
+            self.use_btn.title = 'Use room' if self.room is None else 'Use %.1f×%.1f' % (self.room['w'], self.room['d'])
+            self.use_btn.background_color = C['ok'] if walls >= 2 else C['panel2']
+            self.use_btn.tint_color = C['bg'] if walls >= 2 else C['text']
 
     def refresh_chips(self):
         for k, b in self.chips.items():
@@ -1120,8 +1192,12 @@ class SurveyView(_GridScreen):
                 else:
                     self.ar_status = 'starting camera…'
             else:
-                self.ar_status = 'tracking %s' % self.track
+                self.track_reason = ar.reason() if self.track == 'limited' else ''
+                self.ar_status = 'tracking %s' % self.track + (' (%s)' % self.track_reason.split(':')[0]
+                                                                if self.track_reason else '')
                 self.errors.pop('AR', None)
+                if self.mode in ('scan', 'align'):
+                    self._update_aim()
             pose = ar.pose()
             if pose and self.tf is not None:
                 x, z = roomgeo.to_room(self.tf, pose[0], pose[2])
@@ -1138,16 +1214,102 @@ class SurveyView(_GridScreen):
             self.canvas.set_needs_display()
         if self.ticks % 10 == 0 and self.mode in ('scan', 'align'):
             planes = ar.planes()
+            self._remember(planes)
             v = sum(1 for p in planes if p['align'] == 'v')
-            self._log_change('planes', (v, len(planes) - v), 'AR planes: %d vertical, %d horizontal' % (
-                v, len(planes) - v))
+            sv = sum(1 for p in self.seen_planes.values() if p['align'] == 'v')
+            self._log_change('planes', (v, len(planes) - v, sv, len(self.seen_planes) - sv),
+                             'AR planes now: %d vertical, %d horizontal; seen this scan: %d vertical, '
+                             '%d horizontal; floor %s' % (
+                                 v, len(planes) - v, sv, len(self.seen_planes) - sv,
+                                 '%.2f m' % self.floor_y if self.floor_y is not None else 'not found'))
             if self.mode == 'scan':
-                self._scan_update(planes)
+                self._scan_update()
             else:
                 self._align_update(planes)
 
-    def _scan_update(self, planes):
-        room = roomgeo.build_room(planes)
+    def _remember(self, planes):
+        """Keep every plane ARKit has shown (it merges and drops anchors) and the lowest floor."""
+        cam = self.ar.ray() if self.ar is not None else None
+        for pl in planes:
+            self.seen_planes[pl['id']] = pl
+            if pl['align'] == 'h' and len(pl['pts']) >= 3:
+                y = sum(q[1] for q in pl['pts']) / len(pl['pts'])
+                below = cam is None or y < cam[0][1] - 0.9  # a floor, not a table or a bed
+                if below and (self.floor_y is None or y < self.floor_y):
+                    self.floor_y = y
+
+    def _update_aim(self):
+        ray = self.ar.ray()
+        if ray is None:
+            self.aim = (None, 'no camera pose yet')
+        else:
+            hit = None
+            if self.floor_y is None and not self.hit_broken:
+                try:
+                    hit = self.ar.hit()
+                except Exception:  # the floor-plane maths still works without hit tests
+                    self.hit_broken = True
+                    _log.exception('AR hit test failed; using the floor plane only')
+            self.aim = roomgeo.aim_point(ray[0], ray[1], self.floor_y, hit)
+            pt, why = self.aim
+            if pt is not None and self.floor_y is None and ray[0][1] - pt[1] > 0.9 and ray[1][1] < -0.3:
+                self.floor_y = pt[1]  # aimed down at a surface well below the phone: the floor
+        pt, why = self.aim
+        if self.track != 'normal':
+            self.cross.ok, self.cross.text = False, 'tracking %s' % self.track
+        elif pt is None:
+            self.cross.ok, self.cross.text = False, why
+        else:
+            d = math.sqrt(sum((a - b) ** 2 for a, b in zip(pt, ray[0])))
+            self.cross.ok, self.cross.text = True, '%s · %.1f m away' % (why, d)
+        self.cross.set_needs_display()
+        self._log_change('floor', True if self.floor_y is not None else None, 'AR floor found: %s m below the phone' % (
+            '%.2f' % (ray[0][1] - self.floor_y) if ray and self.floor_y is not None else '?'))
+
+    def on_mark(self, sender):
+        pt, why = self.aim
+        if self.track != 'normal':
+            console.hud_alert('Tracking %s: %s' % (self.track, self.track_reason or 'move slowly') if
+                              self.track == 'limited' else 'AR is still starting', 'error', 1.8)
+            return
+        if pt is None:
+            console.hud_alert('Cannot mark: %s' % why, 'error', 1.6)
+            return
+        xz = (pt[0], pt[2])
+        if self.corners and math.hypot(xz[0] - self.corners[-1][0], xz[1] - self.corners[-1][1]) < 0.3:
+            console.hud_alert('That is the last corner again: aim at the next one', 'error', 1.4)
+            return
+        self.corners.append(xz)
+        haptics.tap(0)
+        _log.info('AR corner %d marked (%s)', len(self.corners), why)
+        self._after_corners()
+
+    def on_undo(self, sender):
+        if self.corners:
+            self.corners.pop()
+            self._after_corners()
+
+    def _after_corners(self):
+        n = len(self.corners)
+        if self.mode == 'scan':
+            self._scan_update()
+            nxt = {0: 'Aim the + at a floor corner and tap Mark corner.',
+                   1: 'Corner 1 marked. Follow the wall to the next corner and mark it.',
+                   2: 'One wall. Mark the next corner: with 3 the room is a rectangle.',
+                   3: 'Two walls: the room is assumed rectangular. Mark the 4th corner to measure it, '
+                      'or more for an odd shape.'}
+            self.guide.text = nxt.get(n, '%d walls (the last corner joins the first). Use room when done.' % n)
+        else:
+            self._align_update(self.ar.planes() if self.ar is not None else [])
+        self._corner_titles()
+        self.paint()
+
+    def _corner_planes(self):
+        return roomgeo.corner_planes(self.corners, self.floor_y) if len(self.corners) >= 2 else []
+
+    def _scan_update(self):
+        planes = list(self.seen_planes.values()) + self._corner_planes()
+        room = roomgeo.build_room(planes, self.floor_y)
         if room is None or room['w'] < 0.5 or room['d'] < 0.5:
             return
         self.room = room
@@ -1160,13 +1322,13 @@ class SurveyView(_GridScreen):
         sp['geo'] = room
         self.tf = roomgeo.make_transform(room['theta'], *room['origin'])
         walls = sum(1 for w in room['walls'] if w['side'] != 'inner')
-        self.sample_btn.title = 'Use this room: %.1f × %.1f m (%d wall%s)' % (
-            room['w'], room['d'], walls, 's' * (walls != 1))
-        self.guide.text = geometry_line(sp).replace('Geometry from ARKit: ', 'So far: ')
+        self._corner_titles()
+        if not self.corners:
+            self.guide.text = geometry_line(sp).replace('Geometry from ARKit: ', 'So far: ')
         self.paint()
 
     def _align_update(self, planes):
-        reg = roomgeo.register(self.space['geo'], planes)
+        reg = roomgeo.register(self.space['geo'], list(planes) + self._corner_planes())
         self._log_change('align', (reg['confidence'], len(reg['candidates'])), 'AR align: %s, %d candidate(s): %s' % (
             reg['confidence'], len(reg['candidates']), reg['note']))
         self.cands = reg['candidates']

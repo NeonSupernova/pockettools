@@ -14,6 +14,11 @@ min corner), with evidence:
   floor reaches it) or 'unknown'.
 - floor area and ceiling height when ARKit saw the floor / ceiling.
 
+Marked corners: plain painted walls give ARKit nothing to track, so on most
+phones without LiDAR it finds few or no vertical planes. The person can aim
+the crosshair at the floor corners instead; each pair of consecutive corners
+becomes a wall (corner_planes), fed through the same code as ARKit's planes.
+
 register(): a later AR session has its own world origin. Re-detected walls
 are matched to the stored room over the four 90-degree orientations and the
 translations that line walls up; ambiguous matches (e.g. a square, empty
@@ -102,10 +107,53 @@ def _levels(planes):
     return floor_y, (max(ceil) if ceil else None), floors
 
 
-def build_room(planes):
-    """Room description in its own frame, or None if nothing usable was detected."""
+AIM_MAX = 10.0     # m: farther aim points are too imprecise to mark
+
+
+def aim_point(pos, fwd, floor_y=None, hit=None):
+    """Where the crosshair points: (point (x, y, z) or None, how it was found or why not).
+
+    pos, fwd: camera position and unit view direction in world space. With a known
+    floor height the ray is intersected with the floor plane (exact, needs nothing in
+    view); otherwise ARKit's hit-test distance along the ray is used, if it has one."""
+    if floor_y is not None:
+        if fwd[1] > -0.05:
+            return None, 'aim lower, at the floor'
+        t = (floor_y - pos[1]) / fwd[1]
+        if 0.1 < t <= AIM_MAX:
+            return (pos[0] + t * fwd[0], floor_y, pos[2] + t * fwd[2]), 'floor'
+        return None, 'too far away (%.0f m)' % t if t > AIM_MAX else 'aim at the floor'
+    if hit:
+        d, kind = hit
+        if 0.1 < d <= AIM_MAX:
+            return (pos[0] + d * fwd[0], pos[1] + d * fwd[1], pos[2] + d * fwd[2]), kind
+    return None, 'floor not found yet: point at the floor and move slowly'
+
+
+def corner_planes(corners, floor_y, closed=None):
+    """Marked floor corners [(x, z), ...] -> vertical 'planes' between consecutive corners.
+
+    Three corners are two walls of the room; from four on, the last corner joins the
+    first (a fourth corner closes a rectangle, more make any polygon)."""
+    y = floor_y if floor_y is not None else 0.0
+    pairs = list(zip(corners, corners[1:]))
+    if closed if closed is not None else len(corners) >= 4:
+        pairs.append((corners[-1], corners[0]))
+    return [{'id': 'corner%d' % i, 'align': 'v', 'src': 'corners',
+             'pts': [(a[0], y, a[1]), (b[0], y, b[1]), (b[0], y + 1.0, b[1]), (a[0], y + 1.0, a[1])]}
+            for i, (a, b) in enumerate(pairs)]
+
+
+def build_room(planes, floor_y=None):
+    """Room description in its own frame, or None if nothing usable was detected.
+
+    floor_y: the floor height remembered from earlier in the scan (ARKit drops and
+    merges planes), used for the ceiling height when no floor plane is in the list."""
     walls = walls_from(planes)
-    floor_y, ceil_y, floors = _levels(planes)
+    seen_floor, ceil_y, floors = _levels(planes)
+    floor_y = min(y for y in (seen_floor, floor_y) if y is not None) if (seen_floor, floor_y) != (None, None) else None
+    if ceil_y is not None and floor_y is not None and ceil_y - floor_y < 1.8:
+        ceil_y = None
     floor_pts = [p for poly in floors for p in poly]
     if not walls and len(floor_pts) < 3:
         return None
@@ -127,7 +175,7 @@ def build_room(planes):
         if side:
             sides[side] = 'measured'
         walls_out.append({'id': w['id'], 'a': a, 'b': b, 'len': w['len'], 'side': side or 'inner',
-                          'status': 'measured'})
+                          'status': 'measured', 'src': 'corners' if w['id'].startswith('corner') else 'arkit'})
     floor_rf = [[(p[0] - ox, p[1] - oz) for p in poly] for poly in rf]
     for side in sides:
         if sides[side] == 'unknown' and floor_rf:
@@ -135,10 +183,18 @@ def build_room(planes):
                     'W': lambda p: p[0] < SIDE_TOL, 'E': lambda p: p[0] > width - SIDE_TOL}[side]
             if any(edge(p) for poly in floor_rf for p in poly):
                 sides[side] = 'estimated'  # floor reaches it, no wall seen
+    marked = sum(1 for pl in planes if pl.get('src') == 'corners')
+    if marked:
+        for side in sides:
+            if sides[side] == 'unknown':
+                sides[side] = 'estimated'  # the marked corners lie on the outline: assumed rectangular
+    planes_seen = len(walls) - marked
+    source = ' + '.join(x for x in ('marked corners' if marked else '',
+                                    'arkit planes' if (planes_seen or floors) else '') if x)
     return {'theta': theta, 'origin': (ox, oz), 'w': width, 'd': depth,
             'height': (ceil_y - floor_y) if (ceil_y is not None and floor_y is not None) else None,
             'floor_area': sum(poly_area(p) for p in floor_rf) if floor_rf else None,
-            'walls': walls_out, 'floor': floor_rf, 'sides': sides, 'source': 'arkit planes'}
+            'walls': walls_out, 'floor': floor_rf, 'sides': sides, 'source': source or 'arkit planes'}
 
 
 # ---- world <-> room ----
