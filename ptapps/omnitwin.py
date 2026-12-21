@@ -907,9 +907,14 @@ class SurveyView(_GridScreen):
             _log.warning('AR disabled: previous session crashed while AR was running')
             console.hud_alert('AR turned off: the last session crashed while it ran (turn it on in ⓘ)', 'error', 3)
         use_ar = (scan or space.get('geo')) and prefs.get('ar', True)
-        if use_ar:
+        try:
             from ptlib import arkit
-            if arkit.supported():
+            use_ar = use_ar and arkit.supported()
+        except Exception:
+            _log.exception('ARKit module unavailable')
+            use_ar = False
+        if use_ar:
+            if True:
                 self.ar_host = ui.View(background_color='black')
                 self.ar_host.corner_radius = 10
                 self.add_subview(self.ar_host)
@@ -928,6 +933,10 @@ class SurveyView(_GridScreen):
         self.cands, self.cand_i = [], 0
         self.track = 'off'
         self.ticks = 0
+        self.errors = {}
+        self.logged = set()
+        self.ar_status = 'not started' if self.ar is not None else ''
+        self.ar_started = time.time()
         self.chips = {}
         for key, label in (('mag', 'MAG'), ('ble', 'BLE'), ('snd', 'MIC'), ('lux', 'LIGHT')):
             b = _btn(label, lambda s, k=key: self.on_chip(k), size=12)
@@ -1012,19 +1021,44 @@ class SurveyView(_GridScreen):
         self.guide.text = ('Suggested %s: ' % twin.cell_name(cell) if cell else '') + msg
 
     # ---- live loop ----
+    def _stage(self, name, fn):
+        """Run one part of the loop; a failure there must not stop the others. Each distinct
+        error is logged once (with traceback) and shown on screen."""
+        try:
+            fn()
+        except Exception as e:
+            msg = '%s: %s' % (type(e).__name__, e)
+            self.errors[name] = msg
+            if (name, msg) not in self.logged:  # once per distinct error, not ten times a second
+                self.logged.add((name, msg))
+                _log.exception('survey %s failed', name)
+            if name == 'AR':
+                self.ar_status = 'error: %s' % msg
+            return False
+        return True
+
     def tick(self):
         s = self.sensors
         if s is None:
             return
         self.ticks += 1
         if self.ar is not None:
-            self._ar_tick()
+            self._stage('AR', self._ar_tick)
         if self.sampler is not None:
-            if self.sampler.tick():
-                self._finish_sample()
-            else:
-                self.sample_btn.title = 'Sampling %s… hold still  %d%%' % (
-                    twin.cell_name(self.selected), round(100 * self.sampler.progress))
+            self._stage('sampling', self._sample_tick)
+        self._stage('readout', self._readout)
+        if self.ticks % 10 == 0:
+            self._stage('chips', self.refresh_chips)
+
+    def _sample_tick(self):
+        if self.sampler.tick():
+            self._finish_sample()
+        else:
+            self.sample_btn.title = 'Sampling %s… hold still  %d%%' % (
+                twin.cell_name(self.selected), round(100 * self.sampler.progress))
+
+    def _readout(self):
+        s = self.sensors
         m = s.mag()
         a, gz = s.posture()
         parts = []
@@ -1035,27 +1069,46 @@ class SurveyView(_GridScreen):
             r = s.meter.read()
             if r:
                 parts.append('EV %.1f' % r['ev'])
-        if self.ar is not None:
-            parts.append('AR %s' % self.track)
+        if self.ar is not None or self.ar_status.startswith(('error', 'failed')):
+            parts.append('AR: %s' % self.ar_status)
         elif a is not None:
             parts.append(('still' if a < 0.04 else 'moving') + (' · flat' if gz < -0.9 else ' · tilt'))
+        others = [k for k in self.errors if k != 'AR']
+        if others:
+            parts.append('⚠ %s: %s' % (others[0], self.errors[others[0]][:60]))
         self.live.text = '  '.join(parts)
-        if self.ticks % 10 == 0:
-            self.refresh_chips()
 
     def _ar_tick(self):
         ar = self.ar
         if ar.view is None:
-            if self.ar_host.width > 0 and self.ticks % 10 == 1:
+            if self.ar_host.width <= 0:
+                self.ar_status = 'waiting for the camera view to be laid out'
+            elif self.ticks % 10 == 1:
+                self.ar_status = 'starting'
                 _set_pref('ar_live', True)  # cleared on a clean stop; survives a hard crash
                 ok = ar.start()
                 self.sensors.caps['ar'] = 'ok' if ok else 'unsupported: %s' % ar.error
+                self.ar_started = time.time()
                 if not ok:
+                    self.ar_status = 'failed to start: %s' % ar.error
                     self.ar = None
                     self._set_mode('grid')
+                    self.guide.text = 'AR could not start (%s). Tap cells by hand instead.' % ar.error
             return
         if self.ticks % 3 == 0:
             self.track = ar.tracking()
+            if self.track == 'starting':
+                waited = time.time() - self.ar_started
+                cam = ar.camera_permission()
+                if cam in ('denied', 'restricted'):
+                    self.ar_status = 'camera access %s: Settings › Pythonista › Camera' % cam
+                elif waited > 4:
+                    self.ar_status = 'no camera frames after %d s (camera %s)' % (waited, cam)
+                else:
+                    self.ar_status = 'starting camera…'
+            else:
+                self.ar_status = 'tracking %s' % self.track
+                self.errors.pop('AR', None)
             pose = ar.pose()
             if pose and self.tf is not None:
                 x, z = roomgeo.to_room(self.tf, pose[0], pose[2])
@@ -1322,9 +1375,14 @@ class LibraryView(ui.View):
 
     @log.bg
     def on_new(self, sender):
-        from ptlib import arkit
+        try:
+            from ptlib import arkit
+            has_ar = arkit.supported()
+        except Exception:  # AR must never take "New space" down with it
+            _log.exception('ARKit module unavailable')
+            has_ar = False
         how = 'size'
-        if arkit.supported():
+        if has_ar:
             opts = ['Scan the room with the camera (automatic walls)', 'Enter the size by hand']
             pick = dialogs.list_dialog('New space', opts)
             if pick is None:
