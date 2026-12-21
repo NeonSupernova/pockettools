@@ -30,6 +30,8 @@ LAYERS = {
     'mag': {'name': 'Magnetic field', 'unit': 'uT', 'tol': 3.0, 'abs': 10.0, 'fmt': '%.1f'},
     'snd': {'name': 'Sound level', 'unit': 'dBFS', 'tol': 6.0, 'abs': 6.0, 'fmt': '%.0f'},
     'lux': {'name': 'Illumination', 'unit': 'EV', 'tol': 1.5, 'abs': 2.0, 'fmt': '%.1f'},
+    # ARKit's own ambient estimate (lumens, 1000 = neutral): a different quantity from EV, never mixed
+    'arl': {'name': 'Light (ARKit estimate)', 'unit': 'lm', 'tol': 250.0, 'abs': 300.0, 'fmt': '%.0f'},
     'ble': {'name': 'Bluetooth', 'unit': 'dBm', 'tol': 8.0, 'abs': 4.0, 'fmt': '%.0f'},
 }
 STATUSES = ('measured', 'corroborated', 'estimated', 'hypothesized', 'conflicted', 'unknown')
@@ -42,8 +44,8 @@ REPEAT_GAP = 60.0  # seconds between samples for them to count as separate visit
 
 # ---- space / observations ----
 def new_space(name, width_m, depth_m, cell_m=0.5):
-    cols = max(1, int(round(width_m / cell_m)))
-    rows = max(1, int(round(depth_m / cell_m)))
+    cols = max(1, int(math.ceil(width_m / cell_m - 1e-6)))
+    rows = max(1, int(math.ceil(depth_m / cell_m - 1e-6)))
     return {'id': uuid.uuid4().hex[:12], 'name': name, 'w': cols * cell_m, 'd': rows * cell_m,
             'cell': cell_m, 'cols': cols, 'rows': rows, 'created': time.time(),
             'sessions': [], 'obs': [], 'notes': [], 'devices': {}, 'version': 1}
@@ -79,7 +81,12 @@ def _value(o, layer):
     v = o.get(layer)
     if not v:
         return None
-    return {'mag': v.get('b'), 'snd': v.get('avg'), 'lux': v.get('ev')}.get(layer)
+    return {'mag': v.get('b'), 'snd': v.get('avg'), 'lux': v.get('ev'), 'arl': v.get('lm')}.get(layer)
+
+
+def _ok(o):
+    """Good posture: still, and flat unless flatness did not apply (None: AR mode, phone upright)."""
+    return o.get('still', True) is not False and o.get('flat', True) is not False
 
 
 def _spec(layer):
@@ -111,7 +118,7 @@ def cell_stats(space, layer, sessions=None):
     out = {}
     for key, items in by.items():
         vals = [v for _, v in items]
-        good = [v for o, v in items if o.get('still', True) and o.get('flat', True)] or vals
+        good = [v for o, v in items if _ok(o)] or vals
         mean = sum(good) / len(good)
         between = math.sqrt(sum((v - mean) ** 2 for v in good) / len(good)) if len(good) > 1 else 0.0
         within = [(o.get(layer) or {}).get('sd') for o, _ in items] if not layer.startswith('ble:') else []
@@ -123,12 +130,26 @@ def cell_stats(space, layer, sessions=None):
         spread = max(vals) - min(vals)
         status = 'conflicted' if (len(vals) > 1 and spread > tol) else 'measured'
         quality = 'good' if len(good) == len(vals) else 'mixed'
-        if not any(o.get('still', True) and o.get('flat', True) for o, _ in items):
+        if not any(_ok(o) for o, _ in items):
             quality = 'low'
         out[key] = {'mean': mean, 'sd': sd, 'n': len(vals), 'visits': visits, 'status': status,
                     'quality': quality, 'spread': spread, 'obs': [o['id'] for o, _ in items],
                     'session': items[-1][0]['session'], 't': max(o['t'] for o, _ in items)}
     return out
+
+
+def display_range(layer, values):
+    """(lo, hi) for colour scales and bar heights, never narrower than a meaningful span for
+    the layer, so sensor noise in a uniform room is not drawn as structure."""
+    if not values:
+        return None, None
+    lo, hi = min(values), max(values)
+    spec = _spec(layer)
+    span = max(spec['abs'], 2 * spec['tol'])
+    if hi - lo < span:
+        mid = (hi + lo) / 2.0
+        lo, hi = mid - span / 2.0, mid + span / 2.0
+    return lo, hi
 
 
 def estimate(stats, cell, radius=2.0):
@@ -166,12 +187,12 @@ def coverage(space, sessions=None):
 def layers_present(space):
     have = set()
     for o in space['obs']:
-        for k in ('mag', 'snd', 'lux', 'ble'):
+        for k in ('mag', 'snd', 'lux', 'arl', 'ble'):
             if o.get(k):
                 have.add(k)
         if o.get('photo') or o.get('labels'):
             have.add('objects')
-    return [k for k in ('mag', 'ble', 'snd', 'lux', 'objects') if k in have]
+    return [k for k in ('mag', 'ble', 'snd', 'lux', 'arl', 'objects') if k in have]
 
 
 def ble_devices(space, sessions=None):
@@ -393,7 +414,7 @@ def insights(space):
                                                               if reg['open'] else '')
                     + ' Evidence: %s.' % ', '.join(reg['support']),
                     'cells': reg['cells'], 'status': reg['status']})
-    for layer in ('mag', 'snd', 'lux'):
+    for layer in ('mag', 'snd', 'lux', 'arl'):
         bad = [k for k, s in cell_stats(space, layer).items() if s['status'] == 'conflicted']
         if bad:
             out.append({'title': '%s: %d conflicting cell%s' % (LAYERS[layer]['name'], len(bad), 's' * (len(bad) > 1)),
@@ -402,7 +423,7 @@ def insights(space):
     sess = [s['id'] for s in space['sessions'] if any(o['session'] == s['id'] for o in space['obs'])]
     if len(sess) >= 2:
         nc = set()
-        for layer in ('mag', 'snd', 'lux'):
+        for layer in ('mag', 'snd', 'lux', 'arl'):
             diff = compare(space, sess[-2], sess[-1], layer)
             ch = [k for k, d in diff.items() if d['status'] == 'changed']
             nc |= set(k for k, d in diff.items() if d['status'] == 'not comparable')
@@ -450,12 +471,14 @@ def export(space, include_photos=False):
         'candidates': [dict(r, cells=[list(c) for c in r['cells']], peak=list(r['peak'])) for r in candidates(space)],
         'cells': dict((layer, dict(('%d,%d' % k, {'value': v['value'], 'status': v['status'], 'n': v['n']})
                                    for k, v in grid(space, layer).items() if v['status'] != 'unknown'))
-                      for layer in ('mag', 'snd', 'lux')),
+                      for layer in ('mag', 'snd', 'lux', 'arl')),
     }
     return {'format': 'omnitwin-lite/1', 'exported': time.time(),
-            'note': 'Geometry is a user-defined floor grid, not a reconstruction. Values are partial '
+            'note': 'Geometry is the floor grid, sized by hand or from ARKit wall/floor planes (see '
+                    'geometry: measured walls vs estimated sides). Values are partial '
                     'observations; estimated cells are interpolated; unknown cells were not measured.',
             'space': dict((k, space[k]) for k in ('id', 'name', 'w', 'd', 'cell', 'cols', 'rows', 'created')),
+            'geometry': space.get('geo'),
             'sessions': space['sessions'], 'devices': space['devices'], 'notes': space['notes'],
             'observations': obs, 'derived': derived}
 

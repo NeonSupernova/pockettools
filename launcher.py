@@ -46,7 +46,8 @@ DEV_RELOAD = True  # re-import modules on each open so edits apply without resta
 LIB = ('ptlib.theme', 'ptlib.storage', 'ptlib.ticker', 'ptlib.haptics', 'ptlib.graph',
        'ptlib.vision', 'ptlib.imgcanvas', 'ptapps.tagger', 'ptlib.elec',
        'ptlib.pydeps', 'ptlib.mediatags', 'ptlib.savefile', 'ptlib.mp4edit',
-       'ptlib.twin', 'ptlib.camlight')
+       'ptlib.twin', 'ptlib.camlight',
+       'ptlib.roomgeo', 'ptlib.arkit', 'ptlib.twin3d', 'ptlib.scene3d')
 APPS = [
     ('volley', 'Volleyball', 'ptapps.volleyball', 'Score, serve/rotation, timeouts, subs, player stats'),
     ('count', 'Counter', 'ptapps.counter', 'Named tally counters'),

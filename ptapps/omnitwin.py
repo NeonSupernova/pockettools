@@ -31,7 +31,7 @@ import console
 import dialogs
 from objc_util import on_main_thread
 
-from ptlib import theme, storage, haptics, log, twin
+from ptlib import theme, storage, haptics, log, twin, roomgeo
 from ptlib.ticker import Ticker
 
 _log = log.get('omnitwin')
@@ -43,7 +43,7 @@ SAMPLE_SECONDS = 3.0
 C = {'bg': '#101419', 'panel': '#192129', 'panel2': '#243039', 'text': '#E9EFF3', 'muted': '#9AABB5',
      'geo': '#58D8E5', 'snd': '#B8A0FF', 'mag': '#ED8BC5', 'ble': '#F4B75F', 'lux': '#F2DF85',
      'ok': '#7CD5A6', 'warn': '#F3B267', 'unknown': '#65747E'}
-LAYER_COLOR = {'mag': C['mag'], 'snd': C['snd'], 'lux': C['lux'], 'ble': C['ble'], 'coverage': C['geo'],
+LAYER_COLOR = {'mag': C['mag'], 'snd': C['snd'], 'lux': C['lux'], 'arl': C['lux'], 'ble': C['ble'], 'coverage': C['geo'],
                'evidence': C['geo'], 'objects': C['geo'], 'changes': C['mag']}
 STATUS_COLOR = {'measured': C['geo'], 'corroborated': C['ok'], 'estimated': C['geo'], 'hypothesized': C['warn'],
                 'conflicted': C['warn'], 'unknown': C['unknown']}
@@ -62,10 +62,11 @@ def rgba(hexcolor, a=1.0):
 
 
 # ---- storage ----
-def _path(*p):
-    d = os.path.join(storage.BASE, APP, *p[:-1]) if len(p) > 1 else os.path.join(storage.BASE, APP)
+def _path(*parts):
+    """data/omnitwin[/dirs...]/file: the last part is a file name; no parts is the folder itself."""
+    d = os.path.join(storage.BASE, APP, *parts[:-1])
     os.makedirs(d, exist_ok=True)
-    return os.path.join(d, p[-1]) if len(p) > 1 else d
+    return os.path.join(d, parts[-1]) if parts else d
 
 
 def list_spaces():
@@ -73,7 +74,7 @@ def list_spaces():
     for n in os.listdir(_path()):
         if n.endswith('.json'):
             s = storage.load(APP, n)
-            if s and s.get('format') is None and 'cols' in s:
+            if s and s.get('format') is None and 'cols' in s and not s.get('pending'):
                 out.append(s)
     return sorted(out, key=lambda s: -max([s['created']] + [o['t'] for o in s['obs']]))
 
@@ -82,12 +83,19 @@ def save_space(space):
     storage.save(APP, space['id'] + '.json', space)
 
 
+def _set_pref(key, value):
+    prefs = storage.load(APP, 'prefs.json', {}) or {}
+    prefs[key] = value
+    storage.save(APP, 'prefs.json', prefs)
+
+
 # ---- sensors ----
 class Sensors(object):
     """Owns every sensor for a survey; all start/stop calls are idempotent."""
 
-    def __init__(self, enabled):
+    def __init__(self, enabled, ar=False):
         self.enabled = dict(enabled)
+        self.ar = ar
         self.caps = {}
         self.motion = self.scanner = self.meter = self.recorder = None
         self._rec_path = None
@@ -114,7 +122,10 @@ class Sensors(object):
         else:
             self.caps['ble'] = 'off'
         self.caps['snd'] = 'ok' if self.enabled.get('snd', True) else 'off'
-        if self.enabled.get('lux', True):
+        if self.ar:  # ARKit owns the camera: light comes from ARKit's own estimate instead
+            self.caps['lux'] = 'off: camera in use by AR (light from the ARKit estimate)'
+            self.caps['arl'] = 'ok' if self.enabled.get('lux', True) else 'off'
+        elif self.enabled.get('lux', True):
             try:
                 from ptlib.camlight import LightMeter
                 self.meter = LightMeter()
@@ -202,8 +213,10 @@ class Sensors(object):
 class Sampler(object):
     """One SAMPLE_SECONDS reading at a cell, driven by the survey's ticker."""
 
-    def __init__(self, sensors):
+    def __init__(self, sensors, ar=None):
         self.s = sensors
+        self.ar = ar
+        self.arl = []
         self.t0 = time.time()
         self.mag, self.motion, self.flat, self.snd, self.lux = [], [], [], [], []
         self.ble_before = {}
@@ -228,6 +241,10 @@ class Sampler(object):
         lv = self.s.mic_level()
         if lv:
             self.snd.append(lv)
+        if self.ar is not None and self.s.enabled.get('lux', True):
+            lm = self.ar.light()
+            if lm is not None:
+                self.arl.append(lm)
         if self.s.meter is not None and self.s.meter.running and self.progress > 0.3:  # let exposure settle
             r = self.s.meter.read()
             if r:
@@ -266,8 +283,13 @@ class Sampler(object):
                     if d.company():
                         info['company'] = d.company()
             out['ble'] = ble
+        if self.arl:
+            mean = sum(self.arl) / len(self.arl)
+            out['arl'] = {'lm': round(mean), 'n': len(self.arl),
+                          'sd': round(math.sqrt(sum((v - mean) ** 2 for v in self.arl) / len(self.arl)), 1)}
         out['still'] = bool(self.motion) and sum(self.motion) / len(self.motion) < 0.04
-        out['flat'] = bool(self.flat) and sum(self.flat) / len(self.flat) < -0.9
+        # AR tracking needs the camera looking at the room, so flatness does not apply there
+        out['flat'] = None if self.ar is not None else (bool(self.flat) and sum(self.flat) / len(self.flat) < -0.9)
         return out
 
 
@@ -290,6 +312,7 @@ class GridCanvas(ui.View):
         self.selected = None
         self.suggested = None
         self.highlight = set()
+        self.me = None          # (x_m, z_m, fx, fz) in room metres, from AR tracking
 
     def geometry(self):
         s = self.space
@@ -330,12 +353,47 @@ class GridCanvas(ui.View):
         for cell, text in self.marks.items():
             ui.draw_string(text, rect=(ox + cell[0] * size, oy + cell[1] * size + size - 13, size, 12),
                            font=('<system-bold>', 9), color=C['text'], alignment=ui.ALIGN_CENTER)
+        self._draw_room(size, ox, oy)
         for cell, col, w in ((self.suggested, C['geo'], 3), (self.selected, C['text'], 3)):
             if cell:
                 p = ui.Path.rect(ox + cell[0] * size + 1.5, oy + cell[1] * size + 1.5, size - 3, size - 3)
                 p.line_width = w
                 ui.set_color(rgba(col))
                 p.stroke()
+
+    def _draw_room(self, size, ox, oy):
+        """Walls ARKit measured (solid), outline sides only estimated (dashed), and you."""
+        geo, cm = self.space.get('geo'), self.space['cell']
+        px = lambda x, z: (ox + x / cm * size, oy + z / cm * size)
+        if geo:
+            w, d = geo['w'], geo['d']
+            edges = {'N': ((0, 0), (w, 0)), 'S': ((0, d), (w, d)), 'W': ((0, 0), (0, d)), 'E': ((w, 0), (w, d))}
+            for side, (a, b) in edges.items():
+                if geo['sides'].get(side) == 'estimated':
+                    p = ui.Path()
+                    p.move_to(*px(*a))
+                    p.line_to(*px(*b))
+                    p.line_width = 1.2
+                    p.set_line_dash([4, 4])
+                    ui.set_color(rgba(C['muted'], 0.9))
+                    p.stroke()
+            for wall in geo['walls']:
+                p = ui.Path()
+                p.move_to(*px(*wall['a']))
+                p.line_to(*px(*wall['b']))
+                p.line_width = 3.5 if wall['side'] != 'inner' else 2.5
+                ui.set_color(rgba(C['text'] if wall['side'] != 'inner' else C['muted']))
+                p.stroke()
+        if self.me:
+            x, y = px(self.me[0], self.me[1])
+            ui.set_color(rgba(C['geo']))
+            ui.Path.oval(x - 6, y - 6, 12, 12).fill()
+            n = math.hypot(self.me[2], self.me[3]) or 1.0
+            p = ui.Path()
+            p.move_to(x, y)
+            p.line_to(x + 18 * self.me[2] / n, y + 18 * self.me[3] / n)
+            p.line_width = 2.5
+            p.stroke()
 
     def _norm(self, v):
         if v is None or self.vmin is None or self.vmax == self.vmin:
@@ -448,15 +506,15 @@ class _GridScreen(ui.View):
         cv.regions, cv.marks, cv.vmin = [], {}, None
         lg.lo = None
         key = self.layer_key()
-        if self.layer in ('mag', 'snd', 'lux') or (self.layer == 'ble' and self.ble_uid):
+        if self.layer in ('mag', 'snd', 'lux', 'arl') or (self.layer == 'ble' and self.ble_uid):
             cv.data = twin.grid(s, key)
             vals = [d['value'] for d in cv.data.values() if d['status'] in ('measured', 'conflicted')]
             if vals:
-                cv.vmin, cv.vmax = min(vals), max(vals)
+                cv.vmin, cv.vmax = twin.display_range(key, vals)  # noise in a uniform room stays pale
                 f = twin.LAYERS['ble' if self.layer == 'ble' else self.layer]['fmt']
-                lg.lo, lg.hi = f % cv.vmin, f % cv.vmax
+                lg.lo, lg.hi = f % min(vals), f % max(vals)
                 lg.unit = twin.LAYERS['ble' if self.layer == 'ble' else self.layer]['unit']
-            kinds = {'mag': ('mag',), 'snd': ('snd',), 'ble': ('ble',), 'lux': ()}[self.layer]
+            kinds = {'mag': ('mag',), 'snd': ('snd',), 'ble': ('ble',), 'lux': (), 'arl': ()}[self.layer]
             cv.regions = [r for r in twin.candidates(s) if r['kind'] in kinds and
                           (self.layer != 'ble' or r.get('uid') == self.ble_uid)]
             lg.text = 'solid measured · hatched estimated\ngrey unknown · dashed candidate region'
@@ -496,7 +554,8 @@ class _GridScreen(ui.View):
     @log.bg
     def on_layer(self, sender):
         items = [('mag', 'Magnetic field (uT)'), ('ble', 'Bluetooth device…'), ('snd', 'Sound level (dBFS)'),
-                 ('lux', 'Illumination (EV)'), ('objects', 'Objects (photos)'), ('coverage', 'Coverage'),
+                 ('lux', 'Illumination (EV)'), ('arl', 'Light, ARKit estimate (lm)'), ('objects', 'Objects (photos)'),
+                 ('coverage', 'Coverage'),
                  ('evidence', 'Evidence status')]
         if len(self._scans()) >= 2:
             items.append(('changes', 'Changes between scans…'))
@@ -567,7 +626,8 @@ class SpaceView(_GridScreen):
         self.inspector.text_color = C['text']
         self.inspector.font = ('<system>', 13)
         self.inspector.corner_radius = 10
-        self.btns = [_btn('Insights', self.on_insights), _btn('Note', self.on_note), _btn('Export', self.on_export)]
+        self.btns = [_btn('Insights', self.on_insights), _btn('3D', self.on_3d), _btn('Note', self.on_note),
+                     _btn('Export', self.on_export)]
         for v in [self.survey_btn, self.inspector] + self.btns:
             self.add_subview(v)
         self.selected = None
@@ -597,6 +657,7 @@ class SpaceView(_GridScreen):
                  '%d samples in %d scan(s) · %d%% covered · layers: %s' % (
                      len(s['obs']), len(self._scans()), round(100 * twin.coverage(s)),
                      ', '.join(twin.layers_present(s)) or 'none yet'),
+                 geometry_line(s),
                  '', 'Tap a cell to inspect it. Insights lists what the twin can answer; Survey adds samples.']
         if not s['obs']:
             lines.append('\nNo samples yet: tap Survey, stand in the room, tap the cell you are on.')
@@ -622,9 +683,11 @@ class SpaceView(_GridScreen):
         s = self.space
         x, y = (cell[0] + 0.5) * s['cell'], (cell[1] + 0.5) * s['cell']
         out = ['%s  (x %.2f m, y %.2f m)' % (twin.cell_name(cell), x, y), '']
-        for layer in ('mag', 'snd', 'lux'):
+        for layer in ('mag', 'snd', 'lux', 'arl'):
             spec = twin.LAYERS[layer]
             g = twin.grid(s, layer)[cell]
+            if layer == 'arl' and g['status'] == 'unknown':
+                continue  # only shown for spaces surveyed in AR mode
             if g['status'] == 'unknown':
                 out.append('%s: unknown (not measured here or nearby)' % spec['name'])
                 continue
@@ -728,23 +791,143 @@ class SpaceView(_GridScreen):
     def on_survey(self, sender):
         self.navigation_view.push_view(SurveyView(self, self.space))
 
+    def on_3d(self, sender):
+        from ptlib import scene3d
+        if not scene3d.available():
+            console.hud_alert('SceneKit is not available', 'error', 1.5)
+            return
+        self.navigation_view.push_view(TwinViewer(self.space, self.layer, self.ble_uid))
+
+
+@log.instrument
+class TwinViewer(_GridScreen):
+    """Orbit / pan / pinch around the twin in 3D (SceneKit). Same layers and evidence rules as 2D."""
+
+    def __init__(self, space, layer='mag', ble_uid=None):
+        super().__init__()
+        self.setup(space)
+        self.name = '3D view'
+        self.layer, self.ble_uid = layer if layer not in ('objects', 'changes') else 'mag', ble_uid
+        self.show = {'walls': True, 'samples': True}
+        self.canvas.hidden = True  # the 2D grid is not used here; the layer button and legend are
+        self.host = ui.View(background_color=C['bg'])
+        self.host.corner_radius = 10
+        self.notes = theme.label('', 11, C['muted'], align=ui.ALIGN_LEFT, lines=0)
+        for v in (self.host, self.notes):
+            self.add_subview(v)
+        self.right_button_items = [ui.ButtonItem(title='Samples', action=lambda s: self.toggle('samples')),
+                                   ui.ButtonItem(title='Walls', action=lambda s: self.toggle('walls'))]
+        from ptlib import scene3d
+        self.scene = scene3d.Scene3D(self.host, C['bg'])
+        self.started = False
+        self.watch = Ticker(0.3, self.tick, self)
+        self.watch.start()
+
+    def layout(self):
+        W, H, p = self.width, self.height, 8
+        self.layer_btn.frame = (p, p, W - 2 * p, 36)
+        self.host.frame = (p, 52, W - 2 * p, H - 52 - 104)
+        self.legend.frame = (p, H - 98, W - 2 * p, 30)
+        self.notes.frame = (p + 2, H - 66, W - 2 * p - 4, 62)
+
+    def tick(self):
+        if not self.started and self.host.width > 0:
+            self.started = True
+            if self.scene.start():
+                self.redraw()
+            else:
+                self.notes.text = '3D view unavailable: %s' % self.scene.error
+        close_offscreen_surveys()
+
+    def toggle(self, what):
+        self.show[what] = not self.show[what]
+        console.hud_alert('%s %s' % (what.title(), 'shown' if self.show[what] else 'hidden'), 'success', 0.8)
+        self.redraw()
+
+    def after_layer(self):
+        if self.layer in ('objects', 'changes'):
+            console.hud_alert('That layer is 2D only', 'error', 1.2)
+            self.layer = 'mag'
+        self.redraw()
+
+    def redraw(self):
+        from ptlib import twin3d
+        self.paint()  # updates the layer button and legend
+        spec = twin3d.scene_spec(self.space, self.layer, C, self.ble_uid, self.show['walls'], self.show['samples'])
+        self.scene.render(spec)
+        self.notes.text = ' '.join(spec['notes']) + '  One finger orbits, two pan, pinch zooms.'
+
+    def cell_tapped(self, cell):
+        pass
+
+    def stop(self):
+        self.watch.stop()
+        self.scene.stop()
+
+
+def geometry_line(s):
+    g = s.get('geo')
+    if not g:
+        return 'Geometry: grid entered by hand (no walls measured).'
+    seen = [k for k, v in g['sides'].items() if v == 'measured']
+    est = [k for k, v in g['sides'].items() if v == 'estimated']
+    bits = ['Geometry from ARKit: %.2f × %.2f m' % (g['w'], g['d']),
+            'walls measured on %s' % (', '.join(seen) or 'no side')]
+    if est:
+        bits.append('%s only estimated from the floor' % ', '.join(est))
+    if g.get('height'):
+        bits.append('ceiling %.2f m' % g['height'])
+    if g.get('floor_area'):
+        bits.append('floor seen %.1f m²' % g['floor_area'])
+    return ' · '.join(bits)
+
 
 # ---- survey ----
 @log.instrument
 class SurveyView(_GridScreen):
-    def __init__(self, explorer, space):
+    """Guided sampling. Modes:
+    grid  - no AR: tap the cell you stand on.
+    scan  - new space from AR: walls and floor are detected live; 'Use this room' fixes the grid.
+    align - saved room, new AR session: propose where you are, you confirm (or align at A1).
+    track - AR pose known in room coordinates: your cell is selected automatically."""
+
+    def __init__(self, explorer, space, scan=False):
         super().__init__()
         self.explorer = explorer
         self.setup(space)
-        self.name = 'Survey'
+        self.name = 'Scan room' if scan else 'Survey'
         prefs = storage.load(APP, 'prefs.json', {}) or {}
         self.enabled = dict({'mag': True, 'ble': True, 'snd': True, 'lux': True}, **prefs.get('enabled', {}))
-        self.sensors = Sensors(self.enabled)
+        self.ar = None
+        self.ar_host = None
+        if prefs.get('ar_live') and log.previous_session_crashed():
+            # the app died while AR was running: don't walk into the same native crash again
+            prefs.update(ar=False, ar_live=False)
+            storage.save(APP, 'prefs.json', prefs)
+            _log.warning('AR disabled: previous session crashed while AR was running')
+            console.hud_alert('AR turned off: the last session crashed while it ran (turn it on in ⓘ)', 'error', 3)
+        use_ar = (scan or space.get('geo')) and prefs.get('ar', True)
+        if use_ar:
+            from ptlib import arkit
+            if arkit.supported():
+                self.ar_host = ui.View(background_color='black')
+                self.ar_host.corner_radius = 10
+                self.add_subview(self.ar_host)
+                self.ar = arkit.ARScanner(self.ar_host)
+        self.mode = 'scan' if (scan and self.ar) else ('align' if self.ar else 'grid')
+        self.sensors = Sensors(self.enabled, ar=self.ar is not None)
         self.sensors.start()
+        if self.ar is not None:
+            self.sensors.caps['ar'] = 'starting'
         self.session = twin.new_session(space, self.sensors.caps)
         self.sampler = None
         self.selected = None
         self.last_cell = None
+        self.tf = None              # AR world -> room frame
+        self.room = None            # live room from the scan
+        self.cands, self.cand_i = [], 0
+        self.track = 'off'
+        self.ticks = 0
         self.chips = {}
         for key, label in (('mag', 'MAG'), ('ble', 'BLE'), ('snd', 'MIC'), ('lux', 'LIGHT')):
             b = _btn(label, lambda s, k=key: self.on_chip(k), size=12)
@@ -756,12 +939,16 @@ class SurveyView(_GridScreen):
         self.sample_btn = _btn('Tap the cell you are standing on', self.on_sample, fg=C['bg'], bg=C['geo'], size=16)
         self.photo_btn = _btn('Photo', self.on_photo)
         self.finish_btn = _btn('Finish', self.on_finish)
-        for v in (self.info_btn, self.live, self.guide, self.sample_btn, self.photo_btn, self.finish_btn):
+        self.yes_btn = _btn('Yes, I am here', self.on_yes, fg=C['bg'], bg=C['ok'], size=14)
+        self.next_btn = _btn('Other place', self.on_next, size=14)
+        self.a1_btn = _btn('Align at A1', self.on_a1, size=14)
+        for v in (self.info_btn, self.live, self.guide, self.sample_btn, self.photo_btn, self.finish_btn,
+                  self.yes_btn, self.next_btn, self.a1_btn):
             self.add_subview(v)
         self.ticker = Ticker(0.1, self.tick, self)
         self.ticker.start()
         _surveys.add(self)
-        self._suggest()
+        self._set_mode(self.mode)
         self.paint()
         self.refresh_chips()
 
@@ -772,26 +959,52 @@ class SurveyView(_GridScreen):
         for i, k in enumerate(('mag', 'ble', 'snd', 'lux')):
             self.chips[k].frame = (p + i * (cw + p), 46, cw, 30)
         self.info_btn.frame = (W - p - 40, 46, 40, 30)
+        y = 84
+        if self.ar_host is not None:
+            ah = max(120, H * 0.26)
+            self.ar_host.frame = (p, y, W - 2 * p, ah)
+            y += ah + p
         bottom = 3 * p + 48 + 40
-        gh = max(150, min(W - 2 * p, H - 84 - bottom - 70))
-        self.canvas.frame = (p, 84, W - 2 * p, gh)
-        y = 84 + gh + 2
+        gh = max(130, min(W - 2 * p, H - y - bottom - 82))
+        self.canvas.frame = (p, y, W - 2 * p, gh)
+        y += gh + 2
         self.legend.frame = (p, y, W - 2 * p, 30)
         self.live.frame = (p + 2, y + 30, W - 2 * p, 16)
         self.guide.frame = (p + 2, y + 46, W - 2 * p, 34)
-        self.sample_btn.frame = (p, H - 2 * p - 48 - 40, W - 2 * p, 48)
+        by = H - 2 * p - 48 - 40
+        self.sample_btn.frame = (p, by, W - 2 * p, 48)
+        third = (W - 4 * p) / 3.0
+        for i, b in enumerate((self.yes_btn, self.next_btn, self.a1_btn)):
+            b.frame = (p + i * (third + p), by, third, 48)
         half = (W - 3 * p) / 2.0
         self.photo_btn.frame = (p, H - p - 40, half, 40)
         self.finish_btn.frame = (2 * p + half, H - p - 40, half, 40)
 
+    def _set_mode(self, mode):
+        self.mode = mode
+        aligning = mode == 'align'
+        for b in (self.yes_btn, self.next_btn, self.a1_btn):
+            b.hidden = not aligning
+        self.sample_btn.hidden = aligning
+        if mode == 'scan':
+            self.sample_btn.title = 'Walk the room: point the camera at every wall'
+            self.guide.text = 'Scanning: walls and floor appear on the grid as ARKit finds them.'
+        elif mode == 'align':
+            self.guide.text = 'Look around at two walls that meet, so the saved room can be found again.'
+        elif mode == 'track':
+            self.sample_btn.title = 'Sample where you stand'
+            self._suggest()
+        else:
+            self._suggest()
+
     def refresh_chips(self):
         for k, b in self.chips.items():
-            cap = self.sensors.caps.get(k, '')
+            cap = self.sensors.caps.get('arl' if (k == 'lux' and self.ar) else k, '')
             on = cap == 'ok' or cap == 'starting'
             b.background_color = LAYER_COLOR[k] if on else C['panel2']
-            b.tint_color = C['bg'] if on else (C['muted'] if cap == 'off' else C['warn'])
-            b.title = {'mag': 'MAG', 'ble': 'BLE', 'snd': 'MIC', 'lux': 'LIGHT'}[k] + (
-                '' if on else (' off' if cap == 'off' else ' ✕'))
+            b.tint_color = C['bg'] if on else (C['muted'] if cap.startswith('off') else C['warn'])
+            b.title = {'mag': 'MAG', 'ble': 'BLE', 'snd': 'MIC', 'lux': 'AR LIGHT' if self.ar else 'LIGHT'}[k] + (
+                '' if on else (' off' if cap.startswith('off') else ' ✕'))
 
     def _suggest(self):
         cell, msg = twin.suggest(self.space, self.session, self.last_cell)
@@ -801,6 +1014,11 @@ class SurveyView(_GridScreen):
     # ---- live loop ----
     def tick(self):
         s = self.sensors
+        if s is None:
+            return
+        self.ticks += 1
+        if self.ar is not None:
+            self._ar_tick()
         if self.sampler is not None:
             if self.sampler.tick():
                 self._finish_sample()
@@ -817,31 +1035,143 @@ class SurveyView(_GridScreen):
             r = s.meter.read()
             if r:
                 parts.append('EV %.1f' % r['ev'])
-        if a is not None:
+        if self.ar is not None:
+            parts.append('AR %s' % self.track)
+        elif a is not None:
             parts.append(('still' if a < 0.04 else 'moving') + (' · flat' if gz < -0.9 else ' · tilt'))
         self.live.text = '  '.join(parts)
-        if int(time.time() * 10) % 10 == 0:
+        if self.ticks % 10 == 0:
             self.refresh_chips()
 
+    def _ar_tick(self):
+        ar = self.ar
+        if ar.view is None:
+            if self.ar_host.width > 0 and self.ticks % 10 == 1:
+                _set_pref('ar_live', True)  # cleared on a clean stop; survives a hard crash
+                ok = ar.start()
+                self.sensors.caps['ar'] = 'ok' if ok else 'unsupported: %s' % ar.error
+                if not ok:
+                    self.ar = None
+                    self._set_mode('grid')
+            return
+        if self.ticks % 3 == 0:
+            self.track = ar.tracking()
+            pose = ar.pose()
+            if pose and self.tf is not None:
+                x, z = roomgeo.to_room(self.tf, pose[0], pose[2])
+                f = roomgeo.rot((pose[3], pose[4]), -self.tf['theta'])
+                self.canvas.me = (x, z, f[0], f[1])
+                cell = roomgeo.cell_of(self.space, (x, z))
+                if self.mode == 'track' and self.sampler is None and cell and self.track == 'normal':
+                    if cell != self.selected:
+                        self.selected = cell
+                        self.canvas.selected = cell
+                        self.sample_btn.title = 'Sample %s (3 s, hold still)' % twin.cell_name(cell)
+                elif self.mode == 'track' and self.sampler is None and self.track != 'normal':
+                    self.sample_btn.title = 'Tracking %s: move slowly, show the camera the room' % self.track
+            self.canvas.set_needs_display()
+        if self.ticks % 10 == 0 and self.mode in ('scan', 'align'):
+            planes = ar.planes()
+            if self.mode == 'scan':
+                self._scan_update(planes)
+            else:
+                self._align_update(planes)
+
+    def _scan_update(self, planes):
+        room = roomgeo.build_room(planes)
+        if room is None or room['w'] < 0.5 or room['d'] < 0.5:
+            return
+        self.room = room
+        sp, cm = self.space, self.space['cell']
+        sp['w'], sp['d'] = room['w'], room['d']
+        sp['cols'], sp['rows'] = max(1, int(math.ceil(room['w'] / cm))), max(1, int(math.ceil(room['d'] / cm)))
+        sp['geo'] = room
+        self.tf = roomgeo.make_transform(room['theta'], *room['origin'])
+        walls = sum(1 for w in room['walls'] if w['side'] != 'inner')
+        self.sample_btn.title = 'Use this room: %.1f × %.1f m (%d wall%s)' % (
+            room['w'], room['d'], walls, 's' * (walls != 1))
+        self.guide.text = geometry_line(sp).replace('Geometry from ARKit: ', 'So far: ')
+        self.paint()
+
+    def _align_update(self, planes):
+        reg = roomgeo.register(self.space['geo'], planes)
+        self.cands = reg['candidates']
+        self.cand_i = min(self.cand_i, max(0, len(self.cands) - 1))
+        if self.cands:
+            self.tf = self.cands[self.cand_i]
+            pose = self.ar.pose()
+            where = roomgeo.cell_of(self.space, roomgeo.to_room(self.tf, pose[0], pose[2])) if pose else None
+            self.yes_btn.title = 'Yes, I am at %s' % (twin.cell_name(where) if where else '?')
+            self.guide.text = reg['note'] + (' (%d of %d)' % (self.cand_i + 1, len(self.cands))
+                                             if len(self.cands) > 1 else '')
+        else:
+            self.tf = None
+            self.canvas.me = None
+            self.guide.text = reg['note']
+
+    # ---- alignment ----
+    def on_yes(self, sender):
+        if self.tf is None:
+            console.hud_alert('No placement yet: look at two walls that meet, or use Align at A1', 'error', 1.6)
+            return
+        self.session['align'] = {'method': 'walls', 'tf': self.tf}
+        self._set_mode('track')
+
+    def on_next(self, sender):
+        if len(self.cands) > 1:
+            self.cand_i = (self.cand_i + 1) % len(self.cands)
+            self.tf = self.cands[self.cand_i]
+        else:
+            console.hud_alert('No other placement fits', 'error', 1.2)
+
+    def on_a1(self, sender):
+        pose = self.ar.pose() if self.ar is not None else None
+        if pose is None:
+            console.hud_alert('AR is not tracking yet', 'error', 1.2)
+            return
+        self.tf = roomgeo.pose_transform(pose[0], pose[2], pose[3], pose[4], self.space['cell'])
+        self.session['align'] = {'method': 'manual A1', 'tf': self.tf}
+        console.hud_alert('Aligned: you are at A1, facing along row 1', 'success', 1.4)
+        self._set_mode('track')
+
+    # ---- sampling ----
     def cell_tapped(self, cell):
-        if self.sampler is not None:
+        if self.sampler is not None or self.mode in ('scan', 'align'):
             return
         self.selected = cell
         self.canvas.selected = cell
-        self.sample_btn.title = 'Sample %s (3 s: hold still, flat, screen up)' % twin.cell_name(cell)
+        hint = '3 s, hold still' if self.ar else '3 s: hold still, flat, screen up'
+        self.sample_btn.title = 'Sample %s (%s)' % (twin.cell_name(cell), hint)
         self.canvas.set_needs_display()
 
     def on_sample(self, sender):
+        if self.mode == 'scan':
+            return self._use_room()
         if self.selected is None:
-            console.hud_alert('Tap the cell you are standing on first', 'error', 1.2)
+            console.hud_alert('Tap the cell you are standing on first' if not self.ar else
+                              'Waiting for your position', 'error', 1.2)
             return
         if self.sampler is None and self.sensors is not None:
             haptics.tap(0)
-            self.sampler = Sampler(self.sensors)
+            self.sampler = Sampler(self.sensors, self.ar)
+
+    def _use_room(self):
+        if self.room is None:
+            console.hud_alert('No walls or floor yet: keep scanning', 'error', 1.4)
+            return
+        self.space.pop('pending', None)
+        self.session['align'] = {'method': 'scan', 'tf': self.tf}
+        save_space(self.space)
+        haptics.tap(1)
+        console.hud_alert('Room saved: %.1f × %.1f m' % (self.room['w'], self.room['d']), 'success', 1.4)
+        self._set_mode('track')
+        self.paint()
 
     def _finish_sample(self):
         res = self.sampler.result(self.space)
         self.sampler = None
+        if self.canvas.me is not None and self.mode == 'track':
+            res['pos'] = [round(self.canvas.me[0], 2), round(self.canvas.me[1], 2)]  # metres in the room
         twin.add_observation(self.space, self.session, self.selected, res)
         self.session['caps'] = dict(self.sensors.caps)
         save_space(self.space)
@@ -849,12 +1179,13 @@ class SurveyView(_GridScreen):
         warn = []
         if not res.get('still'):
             warn.append('you were moving')
-        if not res.get('flat'):
+        if res.get('flat') is False:
             warn.append('phone not flat')
         console.hud_alert('Sampled %s%s' % (twin.cell_name(self.selected), ' (%s)' % ', '.join(warn) if warn else ''),
                           'success' if not warn else 'error', 1.0)
         self.last_cell = self.selected
-        self.sample_btn.title = 'Sampled %s · tap the next cell' % twin.cell_name(self.selected)
+        self.sample_btn.title = 'Sampled %s · %s' % (twin.cell_name(self.selected),
+                                                     'walk on' if self.ar else 'tap the next cell')
         self._suggest()
         self.paint()
 
@@ -869,22 +1200,35 @@ class SurveyView(_GridScreen):
 
     @log.bg
     def on_info(self, sender):
-        caps = self.sensors.caps
+        caps = self.sensors.caps if self.sensors else {}
         lines = []
-        for k, what in (('mag', 'Magnetic field: |B| and vector in uT. A disturbance is not proof of a device.'),
-                        ('ble', 'Bluetooth: signal strength of advertising devices. Not distance, not exact position.'),
-                        ('snd', 'Microphone: relative level only (dBFS), audio deleted after each sample.'),
-                        ('lux', 'Front camera exposure -> EV. Depends on where the lens points: keep it flat.')):
+        rows = [('mag', 'Magnetic field: |B| and vector in uT. A disturbance is not proof of a device.'),
+                ('ble', 'Bluetooth: signal strength of advertising devices. Not distance, not exact position.'),
+                ('snd', 'Microphone: relative level only (dBFS), audio deleted after each sample.')]
+        if self.ar is not None:
+            rows += [('ar', 'ARKit: walls and floor as planes, your position. Plane edges are partial.'),
+                     ('arl', 'ARKit light estimate (lumens, 1000 = neutral). Not the same unit as EV.')]
+        else:
+            rows.append(('lux', 'Front camera exposure -> EV. Depends on where the lens points: keep it flat.'))
+        for k, what in rows:
             lines.append('%s\n   status: %s' % (what, caps.get(k, '?')))
         lines.append('\nNot measured by this version:')
         for name, why in UNSUPPORTED:
             lines.append('%s: %s' % (name, why))
-        console.alert('Sensors', '\n'.join(lines), 'OK', hide_cancel_button=True)
+        ar_on = (storage.load(APP, 'prefs.json', {}) or {}).get('ar', True)
+        try:
+            pick = console.alert('Sensors', '\n'.join(lines), 'OK', 'Turn AR %s' % ('off' if ar_on else 'on'),
+                                 hide_cancel_button=True)
+        except KeyboardInterrupt:
+            return
+        if pick == 2:
+            _set_pref('ar', not ar_on)
+            console.hud_alert('AR %s for the next survey' % ('off' if ar_on else 'on'), 'success', 1.5)
 
     @log.bg
     def on_photo(self, sender):
         if self.selected is None:
-            console.hud_alert('Tap the cell the object is on first', 'error', 1.2)
+            console.hud_alert('Stand on (or tap) the cell the object is on first', 'error', 1.2)
             return
         import photos
         img = photos.capture_image()
@@ -909,26 +1253,41 @@ class SurveyView(_GridScreen):
     @on_main_thread
     def _add_photo(self, name, labels):
         twin.add_observation(self.space, self.session, self.selected,
-                             {'photo': name, 'labels': labels, 'still': True, 'flat': True})
+                             {'photo': name, 'labels': labels, 'still': True, 'flat': None})
         save_space(self.space)
         console.hud_alert('Photo at %s: %s' % (twin.cell_name(self.selected), labels[0][0]), 'success', 1.4)
         self.paint()
 
     def on_finish(self, sender):
+        abandoned = bool(self.space.get('pending'))
         self.close_survey()
-        self.navigation_view.pop_view()
+        nav = self.navigation_view
+        nav.pop_view()
+        if abandoned and self.explorer is not None:
+            nav.pop_view()  # the scan never produced a room: leave its empty explorer too
 
     def close_survey(self):
         _surveys.discard(self)
         if self.sensors is None:
             return
         self.ticker.stop()
+        if self.ar is not None:
+            self.ar.stop()
+        _set_pref('ar_live', False)
         self.sensors.stop()
         self.sensors = None
         self.session['end'] = time.time()
         if not any(o['session'] == self.session['id'] for o in self.space['obs']):
-            self.space['sessions'].remove(self.session)  # empty scans are not history
-        save_space(self.space)
+            if self.session.get('align', {}).get('method') != 'scan':
+                self.space['sessions'].remove(self.session)  # empty surveys are not history
+        if self.space.get('pending'):
+            # scan abandoned before "Use this room": nothing to keep
+            try:
+                os.remove(_path(self.space['id'] + '.json'))
+            except OSError:
+                pass
+        else:
+            save_space(self.space)
         if self.explorer is not None:
             self.explorer.refresh()
 
@@ -963,6 +1322,32 @@ class LibraryView(ui.View):
 
     @log.bg
     def on_new(self, sender):
+        from ptlib import arkit
+        how = 'size'
+        if arkit.supported():
+            opts = ['Scan the room with the camera (automatic walls)', 'Enter the size by hand']
+            pick = dialogs.list_dialog('New space', opts)
+            if pick is None:
+                return
+            how = 'scan' if pick == opts[0] else 'size'
+        if how == 'scan':
+            r = dialogs.form_dialog(title='Scan a room', fields=[
+                {'type': 'text', 'key': 'name', 'title': 'Name', 'value': 'Room'},
+                {'type': 'number', 'key': 'cell', 'title': 'Grid cell size (m)', 'value': '0.5'}])
+            if not r:
+                return
+            try:
+                c = float(r['cell'])
+                if not 0.1 <= c <= 5:
+                    raise ValueError
+            except ValueError:
+                console.hud_alert('Cell size 0.1–5 m', 'error', 1.5)
+                return
+            sp = twin.new_space(r['name'].strip() or 'Room', c, c, c)
+            sp['pending'] = True  # until "Use this room": abandoned scans are removed
+            save_space(sp)
+            self._open(sp, scan=True)
+            return
         r = dialogs.form_dialog(title='New space', fields=[
             {'type': 'text', 'key': 'name', 'title': 'Name', 'value': 'Room'},
             {'type': 'number', 'key': 'w', 'title': 'Width (m)', 'value': '4'},
@@ -983,10 +1368,12 @@ class LibraryView(ui.View):
         self._open(sp)
 
     @on_main_thread
-    def _open(self, sp):
+    def _open(self, sp, scan=False):
         self.refresh()
         self.child = SpaceView(self, sp)
         self.navigation_view.push_view(self.child)
+        if scan:
+            self.navigation_view.push_view(SurveyView(self.child, sp, scan=True))
 
     def tableview_number_of_sections(self, tv):
         return 1
@@ -1017,6 +1404,9 @@ class LibraryView(ui.View):
     def tableview_delete(self, tv, section, row):
         s = self.spaces[row]
         os.replace(_path(s['id'] + '.json'), _path('_deleted', s['id'] + '.json'))  # recoverable
+        photos = _path(s['id'], 'x')[:-2]
+        if os.path.isdir(photos):
+            os.replace(photos, _path('_deleted', s['id']))
         self.refresh()
 
     def tick(self):
