@@ -185,6 +185,69 @@ class ARScanner(object):
         self._marks = group
 
     @on_main_thread
+    def show_prims(self, key, prims, place, floor_y):
+        """Draw twin3d primitives (room metres, y up from the floor) into the camera view.
+
+        place: (x, z, yaw) of the room frame in AR world (twin3d.room_to_world). One group
+        node per key; calling again replaces that group, prims=None just removes it."""
+        if self.view is None:
+            return 0
+        from ptlib.scene3d import SCNVector3, _color
+        groups = self.__dict__.setdefault('_groups', {})
+        old = groups.pop(key, None)
+        if old is not None:
+            old.removeFromParentNode()
+        if not prims or place is None or floor_y is None:
+            return 0
+        Node, Box, Sphere = ObjCClass('SCNNode'), ObjCClass('SCNBox'), ObjCClass('SCNSphere')
+        group = Node.node()
+        group.setPosition_(SCNVector3(place[0], floor_y, place[1]), argtypes=[SCNVector3], restype=None)
+        group.setEulerAngles_(SCNVector3(0.0, place[2], 0.0), argtypes=[SCNVector3], restype=None)
+        for p in prims:
+            sx, sy, sz = p['size']
+            geom = Sphere.sphereWithRadius_(sx) if p['kind'] == 'sphere' else \
+                Box.boxWithWidth_height_length_chamferRadius_(sx, sy, sz, 0.0)
+            mat = geom.firstMaterial()
+            mat.diffuse().setContents_(_color(p['color']))
+            mat.setLightingModelName_(ns('constant'))  # flat colour: paint, not shaded objects
+            if p['alpha'] < 1.0:
+                mat.setTransparency_(p['alpha'])
+                mat.setDoubleSided_(True)
+                mat.setWritesToDepthBuffer_(False)
+            nd = Node.nodeWithGeometry_(geom)
+            x, y, z = p['pos']
+            nd.setPosition_(SCNVector3(x, y, z), argtypes=[SCNVector3], restype=None)
+            if p.get('yaw'):
+                nd.setEulerAngles_(SCNVector3(0.0, p['yaw'], 0.0), argtypes=[SCNVector3], restype=None)
+            if p.get('label'):
+                nd.addChildNode_(self._label(p['label'], p.get('label_color', '#E9EFF3'), sy / 2.0 + 0.06))
+            group.addChildNode_(nd)
+        self.view.scene().rootNode().addChildNode_(group)
+        groups[key] = group
+        return len(prims)
+
+    def _label(self, text, color, lift):
+        """A small text label above a primitive that always faces the camera."""
+        from ptlib.scene3d import SCNVector3, _color
+        t = ObjCClass('SCNText').textWithString_extrusionDepth_(ns(text), 0.0)
+        t.setFont_(ObjCClass('UIFont').boldSystemFontOfSize_(10.0))
+        t.firstMaterial().diffuse().setContents_(_color(color))
+        t.firstMaterial().setLightingModelName_(ns('constant'))
+        t.firstMaterial().setDoubleSided_(True)
+        nd = ObjCClass('SCNNode').nodeWithGeometry_(t)
+        k = 0.006  # 10 pt text -> about 6 cm tall
+        nd.setScale_(SCNVector3(k, k, k), argtypes=[SCNVector3], restype=None)
+        nd.setPosition_(SCNVector3(-len(text) * 2.9 * k, 0.0, 0.0), argtypes=[SCNVector3],
+                        restype=None)  # roughly centred over the holder
+        holder = ObjCClass('SCNNode').node()
+        holder.setPosition_(SCNVector3(0.0, lift, 0.0), argtypes=[SCNVector3], restype=None)
+        holder.addChildNode_(nd)
+        bb = ObjCClass('SCNBillboardConstraint').billboardConstraint()
+        bb.setFreeAxes_(2, argtypes=[c_ulong], restype=None)  # turn about the vertical only: stays upright
+        holder.setConstraints_(ns([bb]))
+        return holder
+
+    @on_main_thread
     def reason(self):
         """Why tracking is limited, in words ('' when it is not)."""
         f = self._frame()
