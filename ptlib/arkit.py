@@ -9,7 +9,9 @@ nothing here touches a simd return:
   SCNMatrix4, 16 plain floats returned through memory, which ctypes handles;
 - a plane's outline comes from ARPlaneGeometry.boundaryVertices, a pointer
   to simd_float3 values (16-byte stride) read straight from memory;
-- light comes from ARLightEstimate.ambientIntensity (a CGFloat).
+- light comes from ARLightEstimate.ambientIntensity (a CGFloat);
+- what the crosshair points at comes from ARSCNView hitTest:types: as a distance
+  (CGFloat) along the camera's view axis, never the result's simd transform.
 
 Everything is polled from the main thread (session.currentFrame), so no
 delegates or blocks are needed. The camera feed is shown in the host view,
@@ -21,10 +23,17 @@ Coordinates: ARKit world space, metres, y up. SCNMatrix4 is row-vector
 import logging
 from ctypes import POINTER, Structure, c_double, c_float, c_long, c_ulong, c_void_p, cast
 
-from objc_util import ObjCClass, load_framework, ns, on_main_thread
+from objc_util import CGPoint, ObjCClass, ObjCInstance, load_framework, ns, on_main_thread
 
 _log = logging.getLogger('pt.arkit')
 TRACKING = {0: 'not available', 1: 'limited', 2: 'normal'}
+REASON = {1: 'initializing: move the phone slowly side to side', 2: 'moving too fast',
+          3: 'too few details in view: more light, or aim at things with texture',
+          4: 'relocalizing: go back to where you started'}
+# ARHitTestResultType: featurePoint 1, estimatedHorizontalPlane 2, estimatedVerticalPlane 4,
+# existingPlane 8, existingPlaneUsingExtent 16, existingPlaneUsingGeometry 32
+HIT_FLOOR = 1 | 2 | 16
+HIT_KIND = {1: 'feature point', 2: 'estimated surface', 4: 'estimated wall', 8: 'plane', 16: 'plane', 32: 'plane'}
 
 
 class SCNMatrix4(Structure):
@@ -112,6 +121,42 @@ class ARScanner(object):
         if f is None:
             return 'starting'
         return TRACKING.get(int(f.camera().trackingState(restype=c_long, argtypes=[])), 'unknown')
+
+    @on_main_thread
+    def reason(self):
+        """Why tracking is limited, in words ('' when it is not)."""
+        f = self._frame()
+        if f is None:
+            return ''
+        return REASON.get(int(f.camera().trackingStateReason(restype=c_long, argtypes=[])), '')
+
+    @on_main_thread
+    def ray(self):
+        """((x, y, z), (dx, dy, dz)): camera position and unit view direction, or None."""
+        node = self.view.pointOfView() if self.view is not None else None
+        if node is None:
+            return None
+        m = node.worldTransform(restype=SCNMatrix4, argtypes=[])
+        d = (-m.m31, -m.m32, -m.m33)
+        n = (d[0] ** 2 + d[1] ** 2 + d[2] ** 2) ** 0.5 or 1.0
+        return (m.m41, m.m42, m.m43), (d[0] / n, d[1] / n, d[2] / n)
+
+    @on_main_thread
+    def hit(self, types=HIT_FLOOR):
+        """(distance in m, kind) of the nearest thing ARKit finds under the view centre, or None."""
+        if self.view is None:
+            return None
+        b = self.view.bounds()
+        ptr = self.view.hitTest_types_(CGPoint(b.size.width / 2.0, b.size.height / 2.0), types,
+                                       restype=c_void_p, argtypes=[CGPoint, c_ulong])
+        if not ptr:
+            return None
+        res = ObjCInstance(ptr)
+        if not res.count():
+            return None
+        r = res.objectAtIndex_(0)
+        kind = int(r.type(restype=c_ulong, argtypes=[]))
+        return float(r.distance(restype=c_double, argtypes=[])), HIT_KIND.get(kind, 'surface')
 
     @on_main_thread
     def pose(self):
