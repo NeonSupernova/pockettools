@@ -989,6 +989,11 @@ class SurveyView(_GridScreen):
         self.reg_key = None
         self.last_tick = None
         self.slow_logged = {}
+        self.map_big = False        # AR: minimap (False) or the full grid over the camera
+        self.overlay_dirty = True   # the twin drawn into the camera view needs redrawing
+        self.overlay_at = 0.0
+        self.overlay_key = None
+        self.floor_assumed = False
         self.ticks = 0
         self.errors = {}
         self.logged = set()
@@ -1018,7 +1023,14 @@ class SurveyView(_GridScreen):
         for v in (self.info_btn, self.live, self.guide, self.sample_btn, self.photo_btn, self.finish_btn,
                   self.yes_btn, self.next_btn, self.a1_btn, self.mark_btn, self.undo_btn, self.use_btn):
             self.add_subview(v)
+        self.nav = theme.label('', 17, C['geo'], align=ui.ALIGN_CENTER)
+        self.nav.hidden = True
+        self.add_subview(self.nav)
         if self.ar_host is not None:
+            self.ar_host.send_to_back()     # full screen: everything else floats over the camera
+            for lbl in (self.guide, self.live, self.nav):
+                lbl.background_color = (0, 0, 0, 0.5)
+                lbl.corner_radius = 8
             self.add_subview(self.cross)  # added after the camera host, so it draws on top
         self.ticker = Ticker(0.1, self.tick, self)
         self.ticker.start()
@@ -1034,19 +1046,30 @@ class SurveyView(_GridScreen):
         for i, k in enumerate(('mag', 'ble', 'snd', 'lux')):
             self.chips[k].frame = (p + i * (cw + p), 46, cw, 30)
         self.info_btn.frame = (W - p - 40, 46, 40, 30)
-        y = 84
+        by = H - 2 * p - 48 - 40
         if self.ar_host is not None:
-            ah = max(120, H * (0.42 if self.mode in ('scan', 'align') else 0.26))
-            self.ar_host.frame = (p, y, W - 2 * p, ah)
-            self.cross.frame = self.ar_host.frame
-            y += ah + p
-        bottom = 3 * p + 48 + 40
-        gh = max(130, min(W - 2 * p, H - y - bottom - 82))
-        self.canvas.frame = (p, y, W - 2 * p, gh)
-        y += gh + 2
-        self.legend.frame = (p, y, W - 2 * p, 30)
-        self.live.frame = (p + 2, y + 30, W - 2 * p, 16)
-        self.guide.frame = (p + 2, y + 46, W - 2 * p, 34)
+            # the camera is the screen; the twin is drawn into it; the grid is a minimap
+            self.ar_host.frame = self.cross.frame = (0, 0, W, H)
+            self.guide.frame = (p, 84, W - 2 * p, 40)
+            self.live.frame = (p, 126, W - 2 * p, 18)
+            self.nav.frame = (p, 148, W - 2 * p, 34)
+            if self.map_big:
+                self.canvas.frame = (p, 186, W - 2 * p, by - 186 - 40)
+                self.legend.frame = (p, by - 36, W - 2 * p, 30)
+            else:
+                m = min(150, W * 0.4)
+                self.canvas.frame = (p, by - p - m, m, m)
+                self.legend.frame = (p, by - p - m, 0, 0)
+            self.legend.hidden = not self.map_big
+        else:
+            y = 84
+            bottom = 3 * p + 48 + 40
+            gh = max(130, min(W - 2 * p, H - y - bottom - 82))
+            self.canvas.frame = (p, y, W - 2 * p, gh)
+            y += gh + 2
+            self.legend.frame = (p, y, W - 2 * p, 30)
+            self.live.frame = (p + 2, y + 30, W - 2 * p, 16)
+            self.guide.frame = (p + 2, y + 46, W - 2 * p, 34)
         by = H - 2 * p - 48 - 40
         self.sample_btn.frame = (p, by, W - 2 * p, 48)
         third = (W - 4 * p) / 3.0
@@ -1077,6 +1100,8 @@ class SurveyView(_GridScreen):
         self.use_btn.hidden = mode != 'scan'
         self.photo_btn.hidden = aligning
         self.cross.hidden = not corners
+        self.nav.hidden = not (self.ar_host is not None and mode == 'track')
+        self.overlay_dirty = True
         self._corner_titles()
         if mode == 'scan':
             self.guide.text = ('Aim the + at a floor corner and tap Mark corner; go round the room in order. '
@@ -1115,6 +1140,10 @@ class SurveyView(_GridScreen):
         cell, msg = twin.suggest(self.space, self.session, self.last_cell)
         self.canvas.suggested = cell
         self.guide.text = ('Suggested %s: ' % twin.cell_name(cell) if cell else '') + msg
+
+    def paint(self):
+        super().paint()
+        self.overlay_dirty = True
 
     # ---- live loop ----
     def _log_change(self, key, value, message):
@@ -1251,6 +1280,10 @@ class SurveyView(_GridScreen):
                         self.sample_btn.title = 'Sample %s (3 s, hold still)' % twin.cell_name(cell)
                 elif self.mode == 'track' and self.sampler is None and self.track != 'normal':
                     self.sample_btn.title = 'Tracking %s: move slowly, show the camera the room' % self.track
+        if self.ticks % 3 == 0 and self.mode == 'track':
+            self._nav_update()
+        if self.ticks % 5 == 0 and self.overlay_dirty and time.time() - self.overlay_at > 1.0:
+            self._overlay_update()
         if self.ticks % 20 == 0 and self.mode in ('scan', 'align'):
             planes = ar.planes()
             self._remember(planes)
@@ -1265,6 +1298,49 @@ class SurveyView(_GridScreen):
                 self._scan_update()
             else:
                 self._align_update(planes)
+
+    def _overlay_update(self):
+        """Draw the twin into the camera view: tiles, outline, candidates, the next spot."""
+        from ptlib import twin3d
+        self.overlay_dirty, self.overlay_at = False, time.time()
+        prims = None
+        if self.tf is not None and self.mode in ('track', 'align'):
+            spec = twin3d.ar_spec(self.space, self.layer, C, self.ble_uid,
+                                  suggested=self.canvas.suggested if self.mode == 'track' else None,
+                                  outline_only=self.mode == 'align')
+            prims = spec['prims']
+        floor = self.floor_y
+        self.floor_assumed = floor is None and self.ray is not None
+        if self.floor_assumed:
+            floor = self.ray[0][1] - 1.35  # phone held at chest height: good enough to see the overlay
+        key = (self.mode, self.layer, self.ble_uid, len(self.space['obs']), self.canvas.suggested,
+               None if self.tf is None else tuple(round(v, 3) for v in (self.tf['theta'], self.tf['ox'], self.tf['oz'])),
+               None if floor is None else round(floor, 2), len(self.space.get('objects', [])))
+        if key == self.overlay_key:
+            return
+        self.overlay_key = key
+        n = self.ar.show_prims('twin', prims, twin3d.room_to_world(self.tf) if self.tf else None, floor)
+        self._log_change('overlay', (self.mode, n > 0), 'AR overlay: %d shapes in the camera view (%s)%s' % (
+            n, self.mode, ', floor height assumed' if self.floor_assumed else ''))
+
+    def _nav_update(self):
+        """Arrow to the suggested next spot, from where the camera is and which way it faces."""
+        from ptlib import twin3d
+        cell = self.canvas.suggested
+        if self.tf is None or self.ray is None or cell is None:
+            text = '' if cell is None else 'Next: %s' % twin.cell_name(cell)
+        elif cell == self.selected:
+            text = 'You are at %s: hold still and tap Sample' % twin.cell_name(cell)
+        else:
+            cm = self.space['cell']
+            x, z, yaw = twin3d.room_to_world(self.tf)
+            rx, rz = (cell[0] + 0.5) * cm, (cell[1] + 0.5) * cm
+            c, s_ = math.cos(yaw), math.sin(yaw)
+            target = (rx * c + rz * s_ + x, -rx * s_ + rz * c + z)
+            arrow, dist, words = twin3d.nav_hint(self.ray[0], self.ray[1], target)
+            text = '%s  Next: %s · %.1f m %s' % (arrow, twin.cell_name(cell), dist, words)
+        if text != self.nav.text:
+            self.nav.text = text
 
     def _world_reset(self, pos):
         """ARKit sometimes loses its place and restarts its world at the phone's current pose: the
@@ -1435,6 +1511,7 @@ class SurveyView(_GridScreen):
             reg['confidence'], len(reg['candidates']), reg['note']))
         self.cands = reg['candidates']
         self.cand_i = min(self.cand_i, max(0, len(self.cands) - 1))
+        self.overlay_dirty = True  # show the saved outline where this placement puts it
         if self.cands:
             self.tf = self.cands[self.cand_i]
             pos = self.ray[0] if self.ray else None
@@ -1459,6 +1536,7 @@ class SurveyView(_GridScreen):
         if len(self.cands) > 1:
             self.cand_i = (self.cand_i + 1) % len(self.cands)
             self.tf = self.cands[self.cand_i]
+            self.overlay_dirty = True
         else:
             console.hud_alert('No other placement fits', 'error', 1.2)
 
@@ -1474,6 +1552,11 @@ class SurveyView(_GridScreen):
 
     # ---- sampling ----
     def cell_tapped(self, cell):
+        if self.ar_host is not None and self.mode in ('scan', 'align', 'track'):
+            self.map_big = not self.map_big  # AR picks your cell itself: a tap resizes the map
+            self.layout()
+            self.canvas.set_needs_display()
+            return
         if self.sampler is not None or self.mode in ('scan', 'align'):
             return
         self.selected = cell
