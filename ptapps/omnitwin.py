@@ -20,6 +20,7 @@ Library -> Space (explorer: layers, legend, tap a cell to inspect) ->
 Survey (stand on a cell, tap it, Sample; follow the suggested cell).
 Data: data/omnitwin/<id>.json, photos in data/omnitwin/<id>/.
 """
+import io
 import json
 import math
 import os
@@ -548,9 +549,9 @@ class _GridScreen(ui.View):
             cv.data = dict((k, {'status': 'unknown', 'value': None}) for k in twin.cells(s))
             for ob in twin.objects(s):
                 cv.data[ob['cell']] = {'status': 'measured', 'value': None}
-                cv.marks[ob['cell']] = ('⚡' if ob['electronic'] else '') + ob['labels'][0][0][:7]
+                cv.marks[ob['cell']] = ('⚡' if ob['electronic'] else '') + ob['name'][:7]
             cv.color = C['geo']
-            lg.text = 'photo labels (on-device, can be wrong)\n⚡ = looks like electronics'
+            lg.text = 'tagged objects and photo labels (on-device, can be wrong)\n⚡ = looks like electronics'
         elif self.layer == 'changes' and self.compare_pair:
             old, new, base = self.compare_pair
             cv.data = dict((k, {'status': 'unknown'}) for k in twin.cells(s))
@@ -565,7 +566,7 @@ class _GridScreen(ui.View):
     @log.bg
     def on_layer(self, sender):
         items = [('mag', 'Magnetic field (uT)'), ('ble', 'Bluetooth device…'), ('snd', 'Sound level (dBFS)'),
-                 ('lux', 'Illumination (EV)'), ('arl', 'Light, ARKit estimate (lm)'), ('objects', 'Objects (photos)'),
+                 ('lux', 'Illumination (EV)'), ('arl', 'Light, ARKit estimate (lm)'), ('objects', 'Objects (tagged + photos)'),
                  ('coverage', 'Coverage'),
                  ('evidence', 'Evidence status')]
         if len(self._scans()) >= 2:
@@ -724,9 +725,17 @@ class SpaceView(_GridScreen):
             out.append('Magnetometer calibration was low: wave the phone in a figure-8 and resample.')
         obs = [ob for ob in twin.objects(s) if ob['cell'] == cell]
         for ob in obs:
-            out.append('Photo: %s (on-device labels; editable as a note)%s' % (
-                ', '.join('%s %d%%' % (l, round(c * 100)) for l, c in ob['labels'][:4]),
-                ' · looks like electronics' if ob['electronic'] else ''))
+            if not ob.get('placed'):
+                out.append('Photo: %s (on-device labels; editable as a note)%s' % (
+                    ', '.join('%s %d%%' % (l, round(c * 100)) for l, c in ob['labels'][:4]),
+                    ' · looks like electronics' if ob['electronic'] else ''))
+                continue
+            ev = twin.object_evidence(s, ob)
+            out += ['', '%s — visible object%s' % (ob['name'], ' (electronics)' if ob['electronic'] else ''),
+                    'Observed:'] + ['  • ' + f for f in ev['facts']] + \
+                   ['Inferred (not proof):'] + ['  • ' + f for f in ev['inferred']] + \
+                   ['  ' + ev['verify'], '  Tagged %s. Rename or delete with Note.' % time.strftime(
+                       '%b %d %H:%M', time.localtime(ob['t']))]
         for reg in twin.candidates(s):
             if cell in reg['cells']:
                 out += ['', '%s — %s' % (reg['label'], reg['status'].upper()),
@@ -767,6 +776,27 @@ class SpaceView(_GridScreen):
         if self.selected is None:
             console.hud_alert('Tap a cell first', 'error', 1)
             return
+        placed = [ob for ob in self.space.get('objects', []) if tuple(ob['cell']) == self.selected]
+        if placed:
+            opts = ['Add a note'] + ['Rename %s' % (ob['label'] or 'object') for ob in placed] + \
+                   ['Delete %s' % (ob['label'] or 'object') for ob in placed]
+            pick = dialogs.list_dialog(twin.cell_name(self.selected), opts)
+            if pick is None:
+                return
+            i = opts.index(pick)
+            if i > 0:
+                ob = placed[(i - 1) % len(placed)]
+                if i <= len(placed):
+                    try:
+                        name = console.input_alert('Rename', 'The classifier\'s guesses are kept as evidence.',
+                                                   ob['label'] or '', 'Save').strip()
+                    except KeyboardInterrupt:
+                        return
+                    if name:
+                        self._edit_object(ob['id'], name)
+                else:
+                    self._edit_object(ob['id'], None)
+                return
         try:
             text = console.input_alert('Note at %s' % twin.cell_name(self.selected),
                                        'Annotations never overwrite observations.', '', 'Save').strip()
@@ -774,6 +804,20 @@ class SpaceView(_GridScreen):
             return
         if text:
             self._add_note(text)
+
+    @on_main_thread
+    def _edit_object(self, oid, name):
+        objs = self.space.get('objects', [])
+        for ob in list(objs):
+            if ob['id'] == oid:
+                if name is None:
+                    objs.remove(ob)
+                    _log.info('object %s deleted', oid)
+                else:
+                    ob['label'] = name
+                    _log.info('object %s renamed', oid)
+        save_space(self.space)
+        self.refresh()
 
     @on_main_thread
     def _add_note(self, text):
@@ -1099,7 +1143,12 @@ class SurveyView(_GridScreen):
         self.mark_btn.hidden = self.undo_btn.hidden = not corners
         self.use_btn.hidden = mode != 'scan'
         self.photo_btn.hidden = aligning
-        self.cross.hidden = not corners
+        tag = self.ar_host is not None and mode == 'track'
+        self.photo_btn.title = 'Tag object' if tag else 'Photo'
+        self.cross.hidden = not (corners or tag)
+        if tag:
+            self.cross.ok, self.cross.text = True, 'aim the + at an object, then Tag object'
+            self.cross.set_needs_display()
         self.nav.hidden = not (self.ar_host is not None and mode == 'track')
         self.overlay_dirty = True
         self._corner_titles()
@@ -1648,6 +1697,8 @@ class SurveyView(_GridScreen):
 
     @log.bg
     def on_photo(self, sender):
+        if self.ar_host is not None and self.mode == 'track' and self.tf is not None:
+            return self.on_object(sender)
         if self.selected is None:
             console.hud_alert('Stand on (or tap) the cell the object is on first', 'error', 1.2)
             return
@@ -1670,6 +1721,77 @@ class SurveyView(_GridScreen):
         thumb.thumbnail((640, 640))
         thumb.save(_path(self.space['id'], name), 'JPEG', quality=80)
         self._add_photo(name, labels or [['unrecognised', 0.0]])
+
+    def on_object(self, sender):
+        """Tag what is under the +: hit-test it in 3D, classify the camera image, let you name it."""
+        from ptlib import arkit
+        if self.track != 'normal' or self.ray is None:
+            console.hud_alert('Tracking is %s: move slowly and show the camera the room first' % self.track, 'error', 1.6)
+            return
+        pos, dirn = self.ray
+        try:
+            h = self.ar.hit(arkit.HIT_OBJECT)
+        except Exception:
+            _log.exception('object hit test failed')
+            h = None
+        if h is None or not 0.1 < h[0] < 6.0:
+            console.hud_alert('Nothing found under the +: aim at the object from 0.3–3 m, with some texture',
+                              'error', 1.8)
+            return
+        d, how = h
+        pt = [pos[i] + dirn[i] * d for i in range(3)]
+        x, z = roomgeo.to_room(self.tf, pt[0], pt[2])
+        cell = roomgeo.cell_of(self.space, (x, z))
+        if cell is None:
+            console.hud_alert('That point is outside the room outline', 'error', 1.4)
+            return
+        known = self.floor_y is not None
+        floor = self.floor_y if known else pos[1] - 1.35
+        y = max(0.0, pt[1] - floor)
+        labels, photo = [], None
+        console.show_activity()
+        try:
+            jpg = self.ar.snapshot_jpeg()
+            if jpg:
+                from PIL import Image
+                from ptlib import vision
+                img = vision.prepare(Image.open(io.BytesIO(jpg)), 1280)
+                w, hgt = img.size
+                k = min(w, hgt) * 0.5  # the middle of the view, where the + is
+                img = img.crop((int(w / 2 - k / 2), int(hgt / 2 - k / 2), int(w / 2 + k / 2), int(hgt / 2 + k / 2)))
+                labels = [[l, round(c, 3)] for l, c in vision.classify(img, top=6, min_conf=0.05)]
+                photo = 'obj%d.jpg' % int(time.time() * 1000)
+                img.thumbnail((480, 480))
+                img.save(_path(self.space['id'], photo), 'JPEG', quality=80)
+        except Exception:
+            _log.exception('object snapshot/classification failed')
+        finally:
+            console.hide_activity()
+        opts = ['%s (%d%%)' % (l, round(c * 100)) for l, c in labels[:5]] + ['Type a name…']
+        pick = dialogs.list_dialog('What is at %s, %.1f m away?' % (twin.cell_name(cell), d), opts)
+        if pick is None:
+            return
+        if pick == opts[-1]:
+            try:
+                label = console.input_alert('Name this object', '', labels[0][0] if labels else '', 'Save').strip()
+            except KeyboardInterrupt:
+                return
+            if not label:
+                return
+        else:
+            label = labels[opts.index(pick)][0]
+        self._add_object(label, labels, (x, y, z), cell, how, d, photo, known)
+
+    @on_main_thread
+    def _add_object(self, label, labels, pos, cell, how, d, photo, known):
+        ob = twin.add_object(self.space, self.session, label, labels, pos, cell, how, d, photo, known)
+        save_space(self.space)
+        _log.info('object tagged: %s at %s, %.2f m up, %s hit %.1f m away%s', label, twin.cell_name(cell), pos[1],
+                  how, d, '' if known else ' (floor assumed)')
+        console.hud_alert('%s pinned at %s' % (label, twin.cell_name(cell)), 'success', 1.2)
+        self.overlay_dirty = True
+        self.paint()
+        return ob
 
     @on_main_thread
     def _add_photo(self, name, labels):

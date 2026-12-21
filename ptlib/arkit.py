@@ -22,7 +22,7 @@ Coordinates: ARKit world space, metres, y up. SCNMatrix4 is row-vector
 """
 import logging
 import math
-from ctypes import POINTER, Structure, c_double, c_float, c_long, c_ulong, c_void_p, cast
+from ctypes import POINTER, Structure, c_double, c_float, c_long, c_ulong, c_void_p, cast, string_at
 
 from objc_util import CGPoint, ObjCClass, ObjCInstance, load_framework, ns, on_main_thread
 
@@ -34,6 +34,7 @@ REASON = {1: 'initializing: move the phone slowly side to side', 2: 'moving too 
 # ARHitTestResultType: featurePoint 1, estimatedHorizontalPlane 2, estimatedVerticalPlane 4,
 # existingPlane 8, existingPlaneUsingExtent 16, existingPlaneUsingGeometry 32
 HIT_FLOOR = 1 | 2 | 16
+HIT_OBJECT = 1 | 2 | 4 | 8 | 16   # anything: feature points first, then planes
 MAX_PTS = 24      # boundary points kept per plane
 HIT_KIND = {1: 'feature point', 2: 'estimated surface', 4: 'estimated wall', 8: 'plane', 16: 'plane', 32: 'plane'}
 
@@ -265,6 +266,36 @@ class ARScanner(object):
         d = (-m.m31, -m.m32, -m.m33)
         n = (d[0] ** 2 + d[1] ** 2 + d[2] ** 2) ** 0.5 or 1.0
         return (m.m41, m.m42, m.m43), (d[0] / n, d[1] / n, d[2] / n)
+
+    @on_main_thread
+    def snapshot_jpeg(self, quality=0.85):
+        """JPEG bytes of the camera image as shown, without our overlay or feature points; or None."""
+        if self.view is None:
+            return None
+        v = self.view
+        hidden = [g for g in list(self.__dict__.get('_groups', {}).values()) + [getattr(self, '_marks', None)]
+                  if g is not None]
+        for g in hidden:
+            g.setHidden_(True)
+        v.setDebugOptions_(0, argtypes=[c_ulong], restype=None)
+        try:
+            img = v.snapshot()
+        finally:
+            v.setDebugOptions_(1 << 30, argtypes=[c_ulong], restype=None)
+            for g in hidden:
+                g.setHidden_(False)
+        if img is None:
+            return None
+        from objc_util import c
+        fn = c.UIImageJPEGRepresentation
+        fn.restype, fn.argtypes = c_void_p, [c_void_p, c_double]
+        ptr = fn(img.ptr, quality)
+        if not ptr:
+            return None
+        data = ObjCInstance(ptr)
+        n = int(data.length(restype=c_ulong, argtypes=[]))
+        buf = data.bytes(restype=c_void_p, argtypes=[])
+        return string_at(buf, n) if buf and n else None
 
     @on_main_thread
     def hit(self, types=HIT_FLOOR):
