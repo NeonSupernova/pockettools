@@ -135,7 +135,7 @@ class Sensors(object):
                 self.caps['lux'] = 'unsupported: %s' % e
         else:
             self.caps['lux'] = 'off'
-        self.start_baro()
+        self.caps['baro'] = 'starting' if self.use_baro else 'off (turn on in ⓘ)'
         for name, why in UNSUPPORTED:
             self.caps[name.lower()] = 'unsupported: ' + why
 
@@ -1027,16 +1027,25 @@ class SurveyView(_GridScreen):
         self.enabled = dict({'mag': True, 'ble': True, 'snd': True, 'lux': True}, **prefs.get('enabled', {}))
         self.ar = None
         self.ar_host = None
-        if prefs.get('ar_live') and log.previous_session_crashed():
+        if prefs.get('ar') is False and prefs.get('baro') is False and not prefs.get('ar_restored'):
+            # one crash used to switch off both; it was the barometer (fixed): AR back on, once
+            prefs.update(ar=True, ar_restored=True)
+            storage.save(APP, 'prefs.json', prefs)
+            _log.warning('AR re-enabled: it was switched off together with the barometer by one crash')
+        crashed = log.previous_session_crashed()
+        if prefs.get('baro_live') and crashed:
+            # the newest native piece is the likeliest culprit: switch off only the barometer
+            prefs.update(baro=False, baro_live=False, ar_live=False)
+            storage.save(APP, 'prefs.json', prefs)
+            _log.warning('barometer disabled: previous session crashed while it ran (AR left on)')
+            console.hud_alert('Barometer turned off: the last session crashed while it ran (ⓘ to turn on)',
+                              'error', 3)
+        elif prefs.get('ar_live') and crashed:
             # the app died while AR was running: don't walk into the same native crash again
             prefs.update(ar=False, ar_live=False)
             storage.save(APP, 'prefs.json', prefs)
             _log.warning('AR disabled: previous session crashed while AR was running')
             console.hud_alert('AR turned off: the last session crashed while it ran (turn it on in ⓘ)', 'error', 3)
-        if prefs.get('baro_live') and log.previous_session_crashed():
-            prefs.update(baro=False, baro_live=False)
-            storage.save(APP, 'prefs.json', prefs)
-            _log.warning('barometer disabled: previous session crashed while it ran')
         self.use_baro = prefs.get('baro', True)
         use_ar = (scan or space.get('geo')) and prefs.get('ar', True)
         try:
@@ -1279,6 +1288,8 @@ class SurveyView(_GridScreen):
             return
         self.ticks += 1
         self.shown = True  # update() only runs while this view is on screen
+        if self.ticks == 30 and s.use_baro and s.baro is None:
+            s.start_baro()  # a few seconds in, on its own: the log then shows if it is what crashes
         now = time.time()
         if self.last_tick is not None and now - self.last_tick > 1.0 and \
                 now - self.slow_logged.get('stall', 0) > 30:

@@ -21,7 +21,6 @@ import logging
 import math
 import os
 import struct
-import threading
 import time
 import wave
 from ctypes import c_bool, c_float, c_long, c_void_p
@@ -39,6 +38,9 @@ MIN_DIST, MAX_DIST = 0.3, 6.0
 
 
 # ---------------------------------------------------------------- barometer
+_graveyard = []   # native objects that ObjC may still call into: never freed while the app runs
+
+
 class Barometer(object):
     def __init__(self):
         self.kpa = self.rel = None
@@ -68,12 +70,18 @@ class Barometer(object):
                     d = ObjCInstance(data)
                     self.kpa = float(d.pressure().doubleValue())
                     self.rel = float(d.relativeAltitude().doubleValue())
+                    if not self.t:
+                        _log.info('barometer: first reading %.2f kPa', self.kpa)
                     self.t = time.time()
                 except Exception as e:  # never let an exception cross back into the block
                     self.error = str(e)
+            # the main queue, as in Pythonista's own CMAltimeter examples: a block called on a
+            # background queue's thread is what crashed a survey on the phone
             self._block = ObjCBlock(handler, restype=None, argtypes=[c_void_p, c_void_p, c_void_p])
-            self._queue = ObjCClass('NSOperationQueue').alloc().init()
+            self._queue = ObjCClass('NSOperationQueue').mainQueue()
             self._alt = ObjCClass('CMAltimeter').alloc().init()
+            _graveyard.extend([handler, self._block, self._alt])
+            _log.info('barometer: start (main queue)')
             self._alt.startRelativeAltitudeUpdatesToQueue_withHandler_(self._queue, self._block)
             return True
         except Exception as e:
@@ -89,10 +97,7 @@ class Barometer(object):
                 alt.stopRelativeAltitudeUpdates()
             except Exception:
                 pass
-        # keep the block referenced a moment: an update already queued may still run
-        blk = self._block
-        threading.Timer(2.0, lambda: blk).start()
-        self._block = None
+        self._block = None   # the block and the altimeter stay alive in _graveyard
 
     def read(self, max_age=5.0):
         if self.kpa is None or time.time() - self.t > max_age:

@@ -17,6 +17,7 @@ must be visible.
 import logging
 import math
 import threading
+import time
 from ctypes import Structure, c_float, c_int32, c_int64, c_uint32
 
 from objc_util import ObjCClass, load_framework
@@ -35,6 +36,11 @@ def ev100(aperture, seconds, iso):
     return math.log2(aperture * aperture / seconds) - math.log2(iso / 100.0)
 
 
+_graveyard = []        # stopped capture sessions are kept, not freed: see stop()
+_last_stop = [0.0]
+_global = threading.Lock()  # one camera session starting or stopping at a time, app-wide
+
+
 class LightMeter(object):
     def __init__(self, position=FRONT):
         self.position = position
@@ -48,7 +54,10 @@ class LightMeter(object):
 
     def start(self):
         """Blocking (startRunning takes a moment): call from a background thread."""
-        with self._lock:
+        wait = 1.5 - (time.time() - _last_stop[0])
+        if wait > 0:   # the previous survey's session may still be winding down
+            time.sleep(wait)
+        with self._lock, _global:
             if self.session is not None:
                 return True
             try:
@@ -101,7 +110,11 @@ class LightMeter(object):
         with self._lock:
             s, self.session, self.device = self.session, None, None
         if s is not None:
-            try:
-                s.stopRunning()
-            except Exception:
-                _log.exception('stopRunning failed')
+            with _global:
+                try:
+                    _log.info('light meter: stopRunning')
+                    s.stopRunning()
+                except Exception:
+                    _log.exception('stopRunning failed')
+                _graveyard.append(s)   # freeing it while AVFoundation winds down can crash natively
+                _last_stop[0] = time.time()

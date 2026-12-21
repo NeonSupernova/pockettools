@@ -226,6 +226,9 @@ class Scanner(object):
         self.stop()
         if self.central is not None:
             self.central.setDelegate_(None)
+            # never free a manager or delegate CoreBluetooth may still be dispatching to: a survey
+            # closed and reopened within a second crashed the app on a native thread
+            _keepalive.extend([self.central, self.delegate])
         self.central = None
         self.delegate = None
         if _handler[0] is self:
