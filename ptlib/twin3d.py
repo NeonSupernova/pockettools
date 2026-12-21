@@ -28,6 +28,25 @@ def _box(name, x, y, z, sx, sy, sz, color, alpha=1.0, yaw=0.0):
             'color': color, 'alpha': alpha}
 
 
+def object_prims(space, colors, labels=True):
+    """Objects placed in 3D: a marker sphere at the hit point plus a thin stem to the floor."""
+    out = []
+    for ob in twin.objects(space):
+        if not ob.get('placed'):
+            continue
+        x, y, z = ob['pos']
+        col = colors['ble'] if ob['electronic'] else colors['geo']
+        p = {'kind': 'sphere', 'name': 'object %s' % ob['name'], 'pos': (x, y, z), 'size': (0.045, 0.045, 0.045),
+             'yaw': 0.0, 'color': col, 'alpha': 0.95}
+        if labels:
+            p['label'] = ob['name'] + ('?' if not ob.get('corrected') and ob['labels'] and ob['labels'][0][1] < 0.5 else '')
+            p['label_color'] = colors['text']
+        out.append(p)
+        if y > 0.08:
+            out.append(_box('object %s stem' % ob['name'], x, y / 2.0, z, 0.008, y, 0.008, col, 0.5))
+    return out
+
+
 def scene_spec(space, layer, colors, ble_uid=None, walls=True, samples=True):
     """{'prims': [...], 'center', 'extent', 'notes': [str], 'scale': (lo, hi, unit) or None}."""
     w, d, cm = space['w'], space['d'], space['cell']
@@ -131,6 +150,10 @@ def scene_spec(space, layer, colors, ble_uid=None, walls=True, samples=True):
                           'yaw': 0.0, 'color': colors['text'], 'alpha': 1.0})
         if pts:
             notes.append('Spheres: where AR tracking placed each sample.')
+    objs = object_prims(space, colors, labels=False)
+    if objs:
+        prims.extend(objs)
+        notes.append('Coloured spheres on stems: objects you tagged (orange = electronics); positions estimated.')
     return {'prims': prims, 'center': (w / 2.0, 0.0, d / 2.0), 'extent': max(w, d, 1.0), 'height': height,
             'notes': notes, 'scale': scale}
 
@@ -203,6 +226,7 @@ def ar_spec(space, layer, colors, ble_uid=None, suggested=None, outline_only=Fal
                           0.04, 1.0, 0.04, colors['geo'], 0.9))
         prims.append(_box('next %s tile' % twin.cell_name(suggested), (c + 0.5) * cm, TILE_H, (r + 0.5) * cm,
                           cm * 0.9, TILE_H, cm * 0.9, colors['geo'], 0.25))
+    prims.extend(object_prims(space, colors))
     return {'prims': prims, 'notes': notes}
 
 

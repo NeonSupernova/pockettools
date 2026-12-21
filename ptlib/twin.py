@@ -302,17 +302,83 @@ def loud_regions(space, sessions=None):
     return out
 
 
+def _electronic(labels):
+    return [l for l in labels if any(w in l.lower() for w in ELECTRONIC)]
+
+
+def add_object(space, session, label, labels, pos, cell, how, dist, photo=None, floor_known=True):
+    """A visible object placed in 3D: pos (x, height, z) in room metres, from an AR hit test.
+
+    label: what the person chose (may differ from the classifier's best guess, which stays
+    in labels: a correction never overwrites the evidence)."""
+    ob = {'id': uuid.uuid4().hex[:8], 'session': session['id'], 't': time.time(), 'label': label,
+          'labels': labels, 'pos': [round(v, 3) for v in pos], 'cell': [int(cell[0]), int(cell[1])],
+          'how': how, 'dist': round(dist, 2), 'photo': photo, 'floor_known': floor_known}
+    space.setdefault('objects', []).append(ob)
+    return ob
+
+
 def objects(space, sessions=None):
-    """Visual identifications: [{'cell', 'labels', 'electronic', 'photo', 'obs'}]."""
+    """Visual identifications: [{'cell', 'labels', 'electronic', 'photo', 'obs', 'name', 'pos'}].
+
+    Both photos tagged to a cell and objects placed in 3D (pos set, 'placed' True)."""
     want = _sessions(space, sessions)
     out = []
     for o in space['obs']:
         if (want is None or o['session'] in want) and o.get('labels'):
             labels = [l for l, _ in o['labels']]
-            elec = [l for l in labels if any(w in l.lower() for w in ELECTRONIC)]
-            out.append({'cell': tuple(o['cell']), 'labels': o['labels'], 'electronic': elec,
-                        'photo': o.get('photo'), 'obs': o['id']})
+            out.append({'cell': tuple(o['cell']), 'labels': o['labels'], 'electronic': _electronic(labels),
+                        'photo': o.get('photo'), 'obs': o['id'], 'name': labels[0], 'pos': None, 'placed': False})
+    for ob in space.get('objects', []):
+        if want is None or ob['session'] in want:
+            names = [ob['label']] if ob['label'] else [l for l, _ in ob['labels']]
+            out.append({'cell': tuple(ob['cell']), 'labels': ob['labels'], 'electronic': _electronic(names),
+                        'photo': ob.get('photo'), 'obs': ob['id'], 'name': ob['label'] or 'object',
+                        'pos': ob['pos'], 'placed': True, 'how': ob['how'], 'dist': ob['dist'],
+                        'corrected': bool(ob['labels']) and ob['label'] != ob['labels'][0][0],
+                        'floor_known': ob.get('floor_known', True), 't': ob['t']})
     return out
+
+
+def object_evidence(space, ob):
+    """What is known about one object, split into observed facts and inferred associations."""
+    facts, inferred = [], []
+    guess = ', '.join('%s %d%%' % (l, round(c * 100)) for l, c in ob['labels'][:3]) or 'nothing recognised'
+    if ob.get('corrected'):
+        facts.append('Named by you: %s (the on-device classifier said: %s)' % (ob['name'], guess))
+    else:
+        facts.append('Identified visually as %s (on-device classifier; editable)' % guess)
+    if ob.get('placed'):
+        x, y, z = ob['pos']
+        err = 0.03 + 0.03 * (ob.get('dist') or 1.0)
+        facts.append('Position: %.2f m across, %.2f m deep, %.2f m up%s, from an ARKit hit test on a %s %.1f m '
+                     'from the phone (ESTIMATED, about ±%.0f cm)' % (
+                         x, z, y, '' if ob.get('floor_known', True) else ' (floor height assumed)',
+                         ob.get('how', 'surface'), ob.get('dist') or 0, err * 100))
+    else:
+        facts.append('Position: somewhere in cell %s (photo tagged to the cell you stood on)' % _cname(ob['cell']))
+    for layer in ('mag', 'snd'):
+        g = grid(space, layer).get(ob['cell'])
+        if g and g['status'] != 'unknown' and g['value'] is not None:
+            facts.append('%s at its cell: %s %s (%s)' % (LAYERS[layer]['name'], LAYERS[layer]['fmt'] % g['value'],
+                                                          LAYERS[layer]['unit'], g['status']))
+    near = [reg for reg in candidates(space) if _near(ob['cell'], reg) and reg.get('tight', True)]
+    kinds = set()
+    for reg in near:
+        kinds.add(reg['kind'])
+        inferred.append('%s nearby (%s): association ESTIMATED from co-location, not proof of identity'
+                        % (reg['label'], reg['status']))
+    if 'ble' not in kinds:
+        inferred.append('Wireless association: unknown (no localized Bluetooth region near it)')
+    if not near:
+        inferred.append('No candidate source near it: either nothing detectable, or the cells around it '
+                        'are not sampled yet')
+    sampled = set(tuple(o['cell']) for o in space['obs'])
+    ring = [(ob['cell'][0] + a, ob['cell'][1] + b) for a in (-1, 0, 1) for b in (-1, 0, 1)]
+    todo = [k for k in ring if 0 <= k[0] < space['cols'] and 0 <= k[1] < space['rows'] and k not in sampled]
+    verify = ('sample %s around it' % ', '.join(_cname(k) for k in todo[:4])) if todo else \
+        'observe it from another position, or switch it off and resample to see what changes'
+    return {'facts': facts, 'inferred': inferred, 'verify': 'Suggested verification: ' + verify}
 
 
 def _near(cell, region, pad=1):
@@ -405,7 +471,7 @@ def insights(space):
     elec = [ob for ob in objects(space) if ob['electronic']]
     out.append({'title': 'Electronics identified visually: %d' % len(elec),
                 'detail': '; '.join('%s at %s' % (', '.join(ob['electronic']), _cname(ob['cell'])) for ob in elec)
-                or 'None yet. Take photos of equipment while surveying (on-device recognition, can be wrong).',
+                or 'None yet. Tag equipment while surveying (on-device recognition, can be wrong).',
                 'cells': [ob['cell'] for ob in elec], 'status': 'estimated' if elec else 'unknown'})
     for reg in candidates(space):
         extra = (' Seen nearby: %s.' % ', '.join(reg['objects'])) if reg.get('objects') else ''
@@ -480,6 +546,7 @@ def export(space, include_photos=False):
             'space': dict((k, space[k]) for k in ('id', 'name', 'w', 'd', 'cell', 'cols', 'rows', 'created')),
             'geometry': space.get('geo'),
             'sessions': space['sessions'], 'devices': space['devices'], 'notes': space['notes'],
+            'objects': space.get('objects', []),
             'observations': obs, 'derived': derived}
 
 
