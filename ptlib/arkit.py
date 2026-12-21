@@ -21,7 +21,7 @@ Coordinates: ARKit world space, metres, y up. SCNMatrix4 is row-vector
 import logging
 from ctypes import POINTER, Structure, c_double, c_float, c_long, c_ulong, c_void_p, cast
 
-from objc_util import ObjCClass, load_framework, on_main_thread
+from objc_util import ObjCClass, load_framework, ns, on_main_thread
 
 _log = logging.getLogger('pt.arkit')
 TRACKING = {0: 'not available', 1: 'limited', 2: 'normal'}
@@ -34,6 +34,7 @@ class SCNMatrix4(Structure):
 def _load():
     load_framework('ARKit')
     load_framework('SceneKit')
+    load_framework('AVFoundation')
 
 
 def supported():
@@ -89,6 +90,16 @@ class ARScanner(object):
                 v.removeFromSuperview()
             except Exception:
                 _log.exception('AR stop failed')
+
+    @on_main_thread
+    def camera_permission(self):
+        """'authorized' / 'denied' / 'restricted' / 'not determined' for the camera."""
+        try:
+            n = int(ObjCClass('AVCaptureDevice').authorizationStatusForMediaType_(ns('vide'), restype=c_long,
+                                                                                 argtypes=[c_void_p]))
+        except Exception as e:
+            return 'unknown (%s)' % e
+        return {0: 'not determined', 1: 'restricted', 2: 'denied', 3: 'authorized'}.get(n, str(n))
 
     def _frame(self):
         if self.view is None:
