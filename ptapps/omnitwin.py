@@ -101,7 +101,9 @@ class Sensors(object):
         self.motion = self.scanner = self.meter = self.recorder = None
         self._rec_path = None
 
-    def start(self):
+    def start(self, defer_ble=False):
+        """defer_ble: don't scan Bluetooth yet (start_ble() later). Dozens of nearby devices mean
+        a stream of callbacks on the main thread, which the AR room scan doesn't need."""
         if self.enabled.get('mag', True):
             try:
                 import motion
@@ -112,16 +114,10 @@ class Sensors(object):
                 self.caps['mag'] = 'unsupported: %s' % e
         else:
             self.caps['mag'] = 'off'
-        if self.enabled.get('ble', True):
-            try:
-                from ptapps import blescan
-                self.scanner = blescan.Scanner()
-                self.scanner.start()
-                self.caps['ble'] = 'ok'
-            except Exception as e:
-                self.caps['ble'] = 'unsupported: %s' % e
+        if defer_ble and self.enabled.get('ble', True):
+            self.caps['ble'] = 'starting'
         else:
-            self.caps['ble'] = 'off'
+            self.start_ble()
         self.caps['snd'] = 'ok' if self.enabled.get('snd', True) else 'off'
         if self.ar:  # ARKit owns the camera: light comes from ARKit's own estimate instead
             self.caps['lux'] = 'off: camera in use by AR (light from the ARKit estimate)'
@@ -139,6 +135,20 @@ class Sensors(object):
             self.caps['lux'] = 'off'
         for name, why in UNSUPPORTED:
             self.caps[name.lower()] = 'unsupported: ' + why
+
+    def start_ble(self):
+        if self.scanner is not None:
+            return
+        if self.enabled.get('ble', True):
+            try:
+                from ptapps import blescan
+                self.scanner = blescan.Scanner()
+                self.scanner.start()
+                self.caps['ble'] = 'ok'
+            except Exception as e:
+                self.caps['ble'] = 'unsupported: %s' % e
+        else:
+            self.caps['ble'] = 'off'
 
     def _start_meter(self):
         self.caps['lux'] = 'ok' if self.meter.start() else 'unsupported: %s' % self.meter.error
@@ -881,7 +891,7 @@ def geometry_line(s):
     if g.get('height'):
         bits.append('ceiling %.2f m' % g['height'])
     if g.get('floor_area'):
-        bits.append('floor seen %.1f m²' % g['floor_area'])
+        bits.append('floor %s %.1f m²' % ('area' if corners else 'seen', g['floor_area']))
     return ' · '.join(bits)
 
 
@@ -954,7 +964,7 @@ class SurveyView(_GridScreen):
                 self.ar = arkit.ARScanner(self.ar_host)
         self.mode = 'scan' if (scan and self.ar) else ('align' if self.ar else 'grid')
         self.sensors = Sensors(self.enabled, ar=self.ar is not None)
-        self.sensors.start()
+        self.sensors.start(defer_ble=self.mode in ('scan', 'align'))
         if self.ar is not None:
             self.sensors.caps['ar'] = 'starting'
         self.session = twin.new_session(space, self.sensors.caps)
@@ -971,6 +981,14 @@ class SurveyView(_GridScreen):
         self.seen_planes = {}       # every plane ARKit reported this session, latest shape
         self.aim = (None, '')
         self.hit_broken = False
+        self.ray = None             # (camera position, view direction) from the last snapshot
+        self.last_pos = None
+        self.resets = 0
+        self.floor_best = 0.0       # area of the plane the floor height came from
+        self.marks_key = None
+        self.reg_key = None
+        self.last_tick = None
+        self.slow_logged = {}
         self.ticks = 0
         self.errors = {}
         self.logged = set()
@@ -1018,7 +1036,7 @@ class SurveyView(_GridScreen):
         self.info_btn.frame = (W - p - 40, 46, 40, 30)
         y = 84
         if self.ar_host is not None:
-            ah = max(120, H * 0.26)
+            ah = max(120, H * (0.42 if self.mode in ('scan', 'align') else 0.26))
             self.ar_host.frame = (p, y, W - 2 * p, ah)
             self.cross.frame = self.ar_host.frame
             y += ah + p
@@ -1048,6 +1066,8 @@ class SurveyView(_GridScreen):
 
     def _set_mode(self, mode):
         self.mode = mode
+        if mode in ('track', 'grid') and getattr(self, 'sensors', None) is not None:
+            self.sensors.start_ble()  # paused while the room was scanned or found
         aligning = mode == 'align'
         for b in (self.yes_btn, self.next_btn, self.a1_btn):
             b.hidden = not aligning
@@ -1106,9 +1126,16 @@ class SurveyView(_GridScreen):
 
     def _stage(self, name, fn):
         """Run one part of the loop; a failure there must not stop the others. Each distinct
-        error is logged once (with traceback) and shown on screen."""
+        error is logged once (with traceback) and shown on screen. Slow stages are logged
+        (at most every 30 s each), so a UI freeze shows up in the log with its cause."""
+        t0 = time.time()
         try:
             fn()
+            dt = time.time() - t0
+            if dt > 0.2 and time.time() - self.slow_logged.get(name, 0) > 30:
+                self.slow_logged[name] = time.time()
+                _log.warning('survey %s took %.2f s (mode %s, %d planes, %d corners)', name, dt, self.mode,
+                             len(self.seen_planes), len(self.corners))
         except Exception as e:
             msg = '%s: %s' % (type(e).__name__, e)
             self.errors[name] = msg
@@ -1126,6 +1153,12 @@ class SurveyView(_GridScreen):
             return
         self.ticks += 1
         self.shown = True  # update() only runs while this view is on screen
+        now = time.time()
+        if self.last_tick is not None and now - self.last_tick > 1.0 and \
+                now - self.slow_logged.get('stall', 0) > 30:
+            self.slow_logged['stall'] = now
+            _log.warning('UI stall: %.1f s between survey ticks (mode %s)', now - self.last_tick, self.mode)
+        self.last_tick = now
         if self.ar is not None:
             self._stage('AR', self._ar_tick)
         self._log_change('status', re.sub(r'\d+', 'N', self.ar_status), 'AR status: %s' % self.ar_status)
@@ -1181,7 +1214,9 @@ class SurveyView(_GridScreen):
                     self.guide.text = 'AR could not start (%s). Tap cells by hand instead.' % ar.error
             return
         if self.ticks % 3 == 0:
-            self.track = ar.tracking()
+            snap = ar.snapshot()  # one main-thread trip for tracking + pose
+            self.track, self.track_reason = snap['tracking'], snap['reason']
+            self.ray = (snap['pos'], snap['dir']) if snap['pos'] is not None else None
             if self.track == 'starting':
                 waited = time.time() - self.ar_started
                 cam = ar.camera_permission()
@@ -1191,18 +1226,23 @@ class SurveyView(_GridScreen):
                     self.ar_status = 'no camera frames after %d s (camera %s)' % (waited, cam)
                 else:
                     self.ar_status = 'starting camera…'
-            else:
-                self.track_reason = ar.reason() if self.track == 'limited' else ''
-                self.ar_status = 'tracking %s' % self.track + (' (%s)' % self.track_reason.split(':')[0]
-                                                                if self.track_reason else '')
-                self.errors.pop('AR', None)
-                if self.mode in ('scan', 'align'):
-                    self._update_aim()
-            pose = ar.pose()
-            if pose and self.tf is not None:
-                x, z = roomgeo.to_room(self.tf, pose[0], pose[2])
-                f = roomgeo.rot((pose[3], pose[4]), -self.tf['theta'])
+                return
+            self.ar_status = 'tracking %s' % self.track + (' (%s)' % self.track_reason.split(':')[0]
+                                                            if self.track_reason else '')
+            self.errors.pop('AR', None)
+            if self.ray is not None and self._world_reset(self.ray[0]):
+                return
+            if self.mode in ('scan', 'align'):
+                self._update_aim()
+            if self.ray is not None and self.tf is not None:
+                pos, d = self.ray
+                x, z = roomgeo.to_room(self.tf, pos[0], pos[2])
+                f = roomgeo.rot((d[0], d[2]), -self.tf['theta'])
+                old = self.canvas.me
                 self.canvas.me = (x, z, f[0], f[1])
+                if old is None or math.hypot(old[0] - x, old[1] - z) > 0.05 or \
+                        abs(old[2] - f[0]) + abs(old[3] - f[1]) > 0.1:
+                    self.canvas.set_needs_display()  # redraw only when you moved or turned
                 cell = roomgeo.cell_of(self.space, (x, z))
                 if self.mode == 'track' and self.sampler is None and cell and self.track == 'normal':
                     if cell != self.selected:
@@ -1211,8 +1251,7 @@ class SurveyView(_GridScreen):
                         self.sample_btn.title = 'Sample %s (3 s, hold still)' % twin.cell_name(cell)
                 elif self.mode == 'track' and self.sampler is None and self.track != 'normal':
                     self.sample_btn.title = 'Tracking %s: move slowly, show the camera the room' % self.track
-            self.canvas.set_needs_display()
-        if self.ticks % 10 == 0 and self.mode in ('scan', 'align'):
+        if self.ticks % 20 == 0 and self.mode in ('scan', 'align'):
             planes = ar.planes()
             self._remember(planes)
             v = sum(1 for p in planes if p['align'] == 'v')
@@ -1227,19 +1266,63 @@ class SurveyView(_GridScreen):
             else:
                 self._align_update(planes)
 
+    def _world_reset(self, pos):
+        """ARKit sometimes loses its place and restarts its world at the phone's current pose: the
+        camera jumps to the new origin. Everything marked in the old world is then meaningless."""
+        last, self.last_pos = self.last_pos, pos
+        if last is None:
+            return False
+        jump = math.sqrt(sum((a - b) ** 2 for a, b in zip(pos, last)))
+        if not (jump > 0.6 and math.sqrt(sum(a * a for a in pos)) < 0.4):
+            return False
+        self.resets += 1
+        _log.warning('AR world reset %d: camera jumped %.1f m to the new origin; %d corner(s), %d plane(s) dropped',
+                     self.resets, jump, len(self.corners), len(self.seen_planes))
+        had = len(self.corners)
+        self.corners, self.seen_planes, self.floor_y, self.floor_best = [], {}, None, 0.0
+        self.marks_key = None
+        self._show_marks()
+        if self.mode == 'scan':
+            self.room, self.tf = None, None
+            self._corner_titles()
+            self.guide.text = 'AR lost its place and restarted%s. Point at the floor, then mark the corners again.' % (
+                ': the %d corner%s marked are gone' % (had, 's' * (had != 1)) if had else '')
+        elif self.mode == 'track':
+            self.tf, self.canvas.me = None, None
+            self._set_mode('align')
+            self.guide.text = 'AR lost its place: find the room again (two walls, 3 corners, or Align at A1).'
+        console.hud_alert('AR lost its place and restarted', 'error', 2)
+        self.paint()
+        return True
+
     def _remember(self, planes):
-        """Keep every plane ARKit has shown (it merges and drops anchors) and the lowest floor."""
-        cam = self.ar.ray() if self.ar is not None else None
+        """Keep every plane ARKit has shown (it merges and drops anchors). The floor is the
+        biggest horizontal plane well below the phone (not a table or a bed), not the lowest:
+        one stray low plane must not move it."""
+        cam = self.ray[0] if self.ray else None
         for pl in planes:
             self.seen_planes[pl['id']] = pl
             if pl['align'] == 'h' and len(pl['pts']) >= 3:
                 y = sum(q[1] for q in pl['pts']) / len(pl['pts'])
-                below = cam is None or y < cam[0][1] - 0.9  # a floor, not a table or a bed
-                if below and (self.floor_y is None or y < self.floor_y):
-                    self.floor_y = y
+                area = roomgeo.poly_area([(q[0], q[2]) for q in pl['pts']])
+                if (cam is None or y < cam[1] - 0.9) and area > self.floor_best:
+                    self.floor_best, self.floor_y = area, y
+        self._show_marks()
+
+    def _show_marks(self):
+        """Corners and the walls between them, drawn into the camera view (only when they change)."""
+        if self.ar is None or not hasattr(self.ar, 'show_marks'):
+            return
+        key = (tuple(self.corners), None if self.floor_y is None else round(self.floor_y, 2))
+        if key != self.marks_key:
+            self.marks_key = key
+            try:
+                self.ar.show_marks(self.corners, self.floor_y, len(self.corners) >= 4)
+            except Exception:
+                _log.exception('AR marks could not be drawn')
 
     def _update_aim(self):
-        ray = self.ar.ray()
+        ray = self.ray
         if ray is None:
             self.aim = (None, 'no camera pose yet')
         else:
@@ -1256,13 +1339,15 @@ class SurveyView(_GridScreen):
                 self.floor_y = pt[1]  # aimed down at a surface well below the phone: the floor
         pt, why = self.aim
         if self.track != 'normal':
-            self.cross.ok, self.cross.text = False, 'tracking %s' % self.track
+            text, ok = 'tracking %s' % self.track, False
         elif pt is None:
-            self.cross.ok, self.cross.text = False, why
+            text, ok = why, False
         else:
             d = math.sqrt(sum((a - b) ** 2 for a, b in zip(pt, ray[0])))
-            self.cross.ok, self.cross.text = True, '%s · %.1f m away' % (why, d)
-        self.cross.set_needs_display()
+            text, ok = '%s · %.1f m away' % (why, round(d, 1)), True
+        if (text, ok) != (self.cross.text, self.cross.ok):
+            self.cross.ok, self.cross.text = ok, text
+            self.cross.set_needs_display()
         self._log_change('floor', True if self.floor_y is not None else None, 'AR floor found: %s m below the phone' % (
             '%.2f' % (ray[0][1] - self.floor_y) if ray and self.floor_y is not None else '?'))
 
@@ -1291,6 +1376,7 @@ class SurveyView(_GridScreen):
 
     def _after_corners(self):
         n = len(self.corners)
+        self._show_marks()
         if self.mode == 'scan':
             self._scan_update()
             nxt = {0: 'Aim the + at a floor corner and tap Mark corner.',
@@ -1308,8 +1394,20 @@ class SurveyView(_GridScreen):
         return roomgeo.corner_planes(self.corners, self.floor_y) if len(self.corners) >= 2 else []
 
     def _scan_update(self):
-        planes = list(self.seen_planes.values()) + self._corner_planes()
-        room = roomgeo.build_room(planes, self.floor_y)
+        seen = list(self.seen_planes.values())
+        if len(self.corners) >= 3:
+            # the corners you marked ARE the room: ARKit's planes (furniture, stray patches) must
+            # not stretch the outline; they still give the ceiling height
+            room = roomgeo.build_room(self._corner_planes(), self.floor_y)
+            if room is not None:
+                lv = roomgeo.build_room([p for p in seen if p['align'] == 'h'], self.floor_y)
+                room['height'] = lv['height'] if lv else None
+                if len(self.corners) >= 4:
+                    tfc = roomgeo.make_transform(room['theta'], *room['origin'])
+                    room['floor'] = [[roomgeo.to_room(tfc, x, z) for x, z in self.corners]]
+                    room['floor_area'] = roomgeo.poly_area(room['floor'][0])
+        else:
+            room = roomgeo.build_room(seen + self._corner_planes(), self.floor_y)
         if room is None or room['w'] < 0.5 or room['d'] < 0.5:
             return
         self.room = room
@@ -1328,6 +1426,10 @@ class SurveyView(_GridScreen):
         self.paint()
 
     def _align_update(self, planes):
+        key = (tuple(sorted((p['id'], len(p['pts'])) for p in planes if p['align'] == 'v')), tuple(self.corners))
+        if key == self.reg_key:
+            return  # nothing new to match: registration is the heaviest maths in the app
+        self.reg_key = key
         reg = roomgeo.register(self.space['geo'], list(planes) + self._corner_planes())
         self._log_change('align', (reg['confidence'], len(reg['candidates'])), 'AR align: %s, %d candidate(s): %s' % (
             reg['confidence'], len(reg['candidates']), reg['note']))
@@ -1335,8 +1437,8 @@ class SurveyView(_GridScreen):
         self.cand_i = min(self.cand_i, max(0, len(self.cands) - 1))
         if self.cands:
             self.tf = self.cands[self.cand_i]
-            pose = self.ar.pose()
-            where = roomgeo.cell_of(self.space, roomgeo.to_room(self.tf, pose[0], pose[2])) if pose else None
+            pos = self.ray[0] if self.ray else None
+            where = roomgeo.cell_of(self.space, roomgeo.to_room(self.tf, pos[0], pos[2])) if pos else None
             self.yes_btn.title = 'Yes, I am at %s' % (twin.cell_name(where) if where else '?')
             self.guide.text = reg['note'] + (' (%d of %d)' % (self.cand_i + 1, len(self.cands))
                                              if len(self.cands) > 1 else '')
