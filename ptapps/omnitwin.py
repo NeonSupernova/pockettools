@@ -935,6 +935,8 @@ class SurveyView(_GridScreen):
         self.ticks = 0
         self.errors = {}
         self.logged = set()
+        self.shown = False          # set by the first tick, which only runs on screen
+        self.offscreen_checks = 0
         self.ar_status = 'not started' if self.ar is not None else ''
         self.ar_started = time.time()
         self.chips = {}
@@ -1042,6 +1044,7 @@ class SurveyView(_GridScreen):
         if s is None:
             return
         self.ticks += 1
+        self.shown = True  # update() only runs while this view is on screen
         if self.ar is not None:
             self._stage('AR', self._ar_tick)
         if self.sampler is not None:
@@ -1480,9 +1483,18 @@ _surveys = set()  # open surveys: sensors must stop however the view is left
 
 
 def close_offscreen_surveys():
-    """Pushed views get no pop callback, so the screens under a survey check on it."""
+    """Pushed views get no pop callback, so the screens under a survey check on it.
+
+    Only a survey that has been shown and is then off screen on two checks in a row
+    counts as left: while a survey is still sliding in, the screen under it is briefly
+    on screen and the survey is not yet, and that once shut every survey down 0.5 s
+    after it opened (no AR, no readouts)."""
     for v in list(_surveys):
-        if not v.on_screen:
+        if not v.shown or v.on_screen:
+            v.offscreen_checks = 0
+            continue
+        v.offscreen_checks += 1
+        if v.offscreen_checks >= 2:
             _log.info('survey left without Finish: stopping sensors')
             v.close_survey()
 
