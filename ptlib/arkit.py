@@ -21,6 +21,7 @@ Coordinates: ARKit world space, metres, y up. SCNMatrix4 is row-vector
 (translation in m41..m43), so world = local * M.
 """
 import logging
+import math
 from ctypes import POINTER, Structure, c_double, c_float, c_long, c_ulong, c_void_p, cast
 
 from objc_util import CGPoint, ObjCClass, ObjCInstance, load_framework, ns, on_main_thread
@@ -33,6 +34,7 @@ REASON = {1: 'initializing: move the phone slowly side to side', 2: 'moving too 
 # ARHitTestResultType: featurePoint 1, estimatedHorizontalPlane 2, estimatedVerticalPlane 4,
 # existingPlane 8, existingPlaneUsingExtent 16, existingPlaneUsingGeometry 32
 HIT_FLOOR = 1 | 2 | 16
+MAX_PTS = 24      # boundary points kept per plane
 HIT_KIND = {1: 'feature point', 2: 'estimated surface', 4: 'estimated wall', 8: 'plane', 16: 'plane', 32: 'plane'}
 
 
@@ -81,6 +83,10 @@ class ARScanner(object):
             host.addSubview_(v)
             cfg = ObjCClass('ARWorldTrackingConfiguration').alloc().init()
             cfg.setPlaneDetection_(3)   # horizontal | vertical
+            try:  # ARKit's tracked feature points as yellow dots: shows where it can see detail
+                v.setDebugOptions_(1 << 30, argtypes=[c_ulong], restype=None)
+            except Exception:
+                _log.info('AR: feature point display unavailable')
             _log.info('AR: runWithConfiguration')
             v.session().runWithConfiguration_(cfg)
             self.view = v
@@ -121,6 +127,62 @@ class ARScanner(object):
         if f is None:
             return 'starting'
         return TRACKING.get(int(f.camera().trackingState(restype=c_long, argtypes=[])), 'unknown')
+
+    @on_main_thread
+    def snapshot(self):
+        """Everything the survey needs each tick, in ONE trip to the main thread:
+        {'tracking', 'reason', 'pos': (x, y, z) or None, 'dir': unit view direction or None}."""
+        out = {'tracking': 'starting', 'reason': '', 'pos': None, 'dir': None}
+        if self.view is None:
+            return out
+        f = self.view.session().currentFrame()
+        if f is not None:
+            cam = f.camera()
+            out['tracking'] = TRACKING.get(int(cam.trackingState(restype=c_long, argtypes=[])), 'unknown')
+            if out['tracking'] == 'limited':
+                out['reason'] = REASON.get(int(cam.trackingStateReason(restype=c_long, argtypes=[])), '')
+        node = self.view.pointOfView()
+        if node is not None:
+            m = node.worldTransform(restype=SCNMatrix4, argtypes=[])
+            d = (-m.m31, -m.m32, -m.m33)
+            n = (d[0] ** 2 + d[1] ** 2 + d[2] ** 2) ** 0.5 or 1.0
+            out['pos'], out['dir'] = (m.m41, m.m42, m.m43), (d[0] / n, d[1] / n, d[2] / n)
+        return out
+
+    @on_main_thread
+    def show_marks(self, corners, floor_y, closed, color=(0.35, 0.85, 0.9)):
+        """Draw marked corners (spheres) and the walls between them (lines on the floor) in the
+        camera view, in AR world coordinates. Replaces what was drawn before."""
+        if self.view is None:
+            return
+        from ptlib.scene3d import SCNVector3
+        old = getattr(self, '_marks', None)
+        if old is not None:
+            old.removeFromParentNode()
+            self._marks = None
+        if not corners or floor_y is None:
+            return
+        Node, Box, Sphere = ObjCClass('SCNNode'), ObjCClass('SCNBox'), ObjCClass('SCNSphere')
+        col = ObjCClass('UIColor').colorWithRed_green_blue_alpha_(color[0], color[1], color[2], 1.0)
+        group = Node.node()
+
+        def add(geom, x, y, z, yaw=0.0):
+            geom.firstMaterial().diffuse().setContents_(col)
+            nd = Node.nodeWithGeometry_(geom)
+            nd.setPosition_(SCNVector3(x, y, z), argtypes=[SCNVector3], restype=None)
+            if yaw:
+                nd.setEulerAngles_(SCNVector3(0.0, yaw, 0.0), argtypes=[SCNVector3], restype=None)
+            group.addChildNode_(nd)
+        for x, z in corners:
+            add(Sphere.sphereWithRadius_(0.035), x, floor_y + 0.03, z)
+        pairs = list(zip(corners, corners[1:])) + ([(corners[-1], corners[0])] if closed else [])
+        for (ax, az), (bx, bz) in pairs:
+            length = math.hypot(bx - ax, bz - az)
+            if length > 0.05:
+                add(Box.boxWithWidth_height_length_chamferRadius_(length, 0.012, 0.025, 0.0),
+                    (ax + bx) / 2.0, floor_y + 0.01, (az + bz) / 2.0, -math.atan2(bz - az, bx - ax))
+        self.view.scene().rootNode().addChildNode_(group)
+        self._marks = group
 
     @on_main_thread
     def reason(self):
@@ -201,7 +263,8 @@ class ARScanner(object):
                 continue
             raw = cast(ptr, POINTER(c_float * (4 * n))).contents  # simd_float3: x, y, z, padding
             m = node.worldTransform(restype=SCNMatrix4, argtypes=[])
-            pts = [_apply(m, raw[4 * k], raw[4 * k + 1], raw[4 * k + 2]) for k in range(n)]
+            step = max(1, n // MAX_PTS)  # outlines can have hundreds of points: keep this call short
+            pts = [_apply(m, raw[4 * k], raw[4 * k + 1], raw[4 * k + 2]) for k in range(0, n, step)]
             align = 'v' if int(a.alignment(restype=c_long, argtypes=[])) == 1 else 'h'
             out.append({'id': str(a.identifier().UUIDString()), 'align': align, 'pts': pts})
         return out
