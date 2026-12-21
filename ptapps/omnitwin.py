@@ -12,7 +12,8 @@ honestly measure from where you stand:
   Light      EV100 from the front camera's auto-exposure, phone flat, screen up
   Objects    a photo you take, labelled on-device by Vision (can be wrong)
 
-Barometer, Wi-Fi, UWB and speaker echo are listed as unsupported, with why.
+Barometer (relative height), speaker-chirp echo (reverberation, reflections) and a flashlight
+response test are optional; Wi-Fi and UWB are listed as unsupported, with why.
 All analysis (evidence status, candidate sources, guidance, comparison,
 insights, export) lives in ptlib/twin.py; this file is sensors and UI.
 
@@ -45,15 +46,13 @@ SAMPLE_SECONDS = 3.0
 C = {'bg': '#101419', 'panel': '#192129', 'panel2': '#243039', 'text': '#E9EFF3', 'muted': '#9AABB5',
      'geo': '#58D8E5', 'snd': '#B8A0FF', 'mag': '#ED8BC5', 'ble': '#F4B75F', 'lux': '#F2DF85',
      'ok': '#7CD5A6', 'warn': '#F3B267', 'unknown': '#65747E'}
-LAYER_COLOR = {'mag': C['mag'], 'snd': C['snd'], 'lux': C['lux'], 'arl': C['lux'], 'ble': C['ble'], 'coverage': C['geo'],
+LAYER_COLOR = {'mag': C['mag'], 'snd': C['snd'], 'lux': C['lux'], 'arl': C['lux'], 'rt': C['snd'], 'ble': C['ble'], 'coverage': C['geo'],
                'evidence': C['geo'], 'objects': C['geo'], 'changes': C['mag']}
 STATUS_COLOR = {'measured': C['geo'], 'corroborated': C['ok'], 'estimated': C['geo'], 'hypothesized': C['warn'],
                 'conflicted': C['warn'], 'unknown': C['unknown']}
 UNSUPPORTED = [
-    ('Barometer', 'only reachable through a block-based API this app avoids for stability'),
     ('Wi-Fi', 'iOS does not expose nearby networks or signal strength to apps'),
     ('UWB', 'works only with cooperating devices; it is not a general radar'),
-    ('Acoustic echo', 'speaker chirps are not part of this version'),
     ('GPS', 'not used: indoors it adds nothing to a room grid and it is personal data'),
 ]
 
@@ -95,9 +94,11 @@ def _set_pref(key, value):
 class Sensors(object):
     """Owns every sensor for a survey; all start/stop calls are idempotent."""
 
-    def __init__(self, enabled, ar=False):
+    def __init__(self, enabled, ar=False, baro=True):
         self.enabled = dict(enabled)
         self.ar = ar
+        self.use_baro = baro
+        self.baro = None
         self.caps = {}
         self.motion = self.scanner = self.meter = self.recorder = None
         self._rec_path = None
@@ -134,8 +135,27 @@ class Sensors(object):
                 self.caps['lux'] = 'unsupported: %s' % e
         else:
             self.caps['lux'] = 'off'
+        self.start_baro()
         for name, why in UNSUPPORTED:
             self.caps[name.lower()] = 'unsupported: ' + why
+
+    def start_baro(self):
+        if not self.use_baro:
+            self.caps['baro'] = 'off (turn on in ⓘ)'
+            return
+        try:
+            from ptlib.extrasense import Barometer
+            b = Barometer()
+            _set_pref('baro_live', True)   # cleared on a clean stop; survives a hard crash
+            if b.start():
+                self.baro = b
+                self.caps['baro'] = 'ok'
+            else:
+                self.caps['baro'] = 'unsupported: %s' % b.error
+                _set_pref('baro_live', False)
+        except Exception as e:
+            self.caps['baro'] = 'unsupported: %s' % e
+            _set_pref('baro_live', False)
 
     def start_ble(self):
         if self.scanner is not None:
@@ -164,6 +184,10 @@ class Sensors(object):
         if self.meter is not None:
             self.meter.stop()
             self.meter = None
+        if self.baro is not None:
+            self.baro.stop()
+            self.baro = None
+            _set_pref('baro_live', False)
         self.stop_mic()
 
     # live readings
@@ -295,6 +319,9 @@ class Sampler(object):
                     if d.company():
                         info['company'] = d.company()
             out['ble'] = ble
+        b = self.s.baro.read() if self.s.baro is not None else None
+        if b:
+            out['baro'] = {'kpa': round(b[0], 3), 'rel': round(b[1], 2)}
         if self.arl:
             mean = sum(self.arl) / len(self.arl)
             out['arl'] = {'lm': round(mean), 'n': len(self.arl),
@@ -566,7 +593,8 @@ class _GridScreen(ui.View):
     @log.bg
     def on_layer(self, sender):
         items = [('mag', 'Magnetic field (uT)'), ('ble', 'Bluetooth device…'), ('snd', 'Sound level (dBFS)'),
-                 ('lux', 'Illumination (EV)'), ('arl', 'Light, ARKit estimate (lm)'), ('objects', 'Objects (tagged + photos)'),
+                 ('lux', 'Illumination (EV)'), ('arl', 'Light, ARKit estimate (lm)'),
+                 ('rt', 'Reverberation, echo tests (s)'), ('objects', 'Objects (tagged + photos)'),
                  ('coverage', 'Coverage'),
                  ('evidence', 'Evidence status')]
         if len(self._scans()) >= 2:
@@ -695,11 +723,11 @@ class SpaceView(_GridScreen):
         s = self.space
         x, y = (cell[0] + 0.5) * s['cell'], (cell[1] + 0.5) * s['cell']
         out = ['%s  (x %.2f m, y %.2f m)' % (twin.cell_name(cell), x, y), '']
-        for layer in ('mag', 'snd', 'lux', 'arl'):
+        for layer in ('mag', 'snd', 'lux', 'arl', 'rt'):
             spec = twin.LAYERS[layer]
             g = twin.grid(s, layer)[cell]
-            if layer == 'arl' and g['status'] == 'unknown':
-                continue  # only shown for spaces surveyed in AR mode
+            if layer in ('arl', 'rt') and g['status'] == 'unknown':
+                continue  # only shown for spaces surveyed in AR mode / with echo tests
             if g['status'] == 'unknown':
                 out.append('%s: unknown (not measured here or nearby)' % spec['name'])
                 continue
@@ -720,6 +748,18 @@ class SpaceView(_GridScreen):
             top = sorted(ble.items(), key=lambda kv: -max(kv[1]))[:5]
             out.append('Bluetooth heard here (RSSI is not distance): ' + '; '.join(
                 '%s %d dBm' % (twin.device_label(s, u), max(v)) for u, v in top))
+        for o in here:
+            when = time.strftime('%b %d %H:%M', time.localtime(o['t']))
+            if o.get('rt'):
+                out += ['Echo test (%s):' % when] + ['  • ' + x for x in twin.echo_lines(s, o)]
+            if o.get('flash'):
+                f = o['flash']
+                out.append('Flashlight test (%s): %d -> %d lm (+%d)%s. ESTIMATED: a strong response means near or '
+                           'bright surfaces or a dark room; it is not a material identification.' % (
+                               when, f['off'], f['on'], f['gain'], '' if f['reliable'] else ', room light drifted'))
+            if o.get('baro'):
+                out.append('Barometer (%s): %.2f kPa, %+.2f m relative height' % (when, o['baro']['kpa'],
+                                                                                    o['baro']['rel']))
         mags = [o['mag'] for o in here if o.get('mag')]
         if mags and mags[-1].get('acc', 2) < 1:
             out.append('Magnetometer calibration was low: wave the phone in a figure-8 and resample.')
@@ -993,6 +1033,11 @@ class SurveyView(_GridScreen):
             storage.save(APP, 'prefs.json', prefs)
             _log.warning('AR disabled: previous session crashed while AR was running')
             console.hud_alert('AR turned off: the last session crashed while it ran (turn it on in ⓘ)', 'error', 3)
+        if prefs.get('baro_live') and log.previous_session_crashed():
+            prefs.update(baro=False, baro_live=False)
+            storage.save(APP, 'prefs.json', prefs)
+            _log.warning('barometer disabled: previous session crashed while it ran')
+        self.use_baro = prefs.get('baro', True)
         use_ar = (scan or space.get('geo')) and prefs.get('ar', True)
         try:
             from ptlib import arkit
@@ -1007,7 +1052,7 @@ class SurveyView(_GridScreen):
                 self.add_subview(self.ar_host)
                 self.ar = arkit.ARScanner(self.ar_host)
         self.mode = 'scan' if (scan and self.ar) else ('align' if self.ar else 'grid')
-        self.sensors = Sensors(self.enabled, ar=self.ar is not None)
+        self.sensors = Sensors(self.enabled, ar=self.ar is not None, baro=self.use_baro)
         self.sensors.start(defer_ble=self.mode in ('scan', 'align'))
         if self.ar is not None:
             self.sensors.caps['ar'] = 'starting'
@@ -1052,6 +1097,7 @@ class SurveyView(_GridScreen):
             self.chips[key] = b
             self.add_subview(b)
         self.info_btn = _btn('ⓘ', self.on_info, size=15)
+        self.tests_btn = _btn('Tests', self.on_tests, size=12)
         self.live = theme.label('', 12, C['text'], mono=True, align=ui.ALIGN_LEFT)
         self.guide = theme.label('', 13, C['geo'], align=ui.ALIGN_LEFT, lines=2)
         self.sample_btn = _btn('Tap the cell you are standing on', self.on_sample, fg=C['bg'], bg=C['geo'], size=16)
@@ -1064,7 +1110,7 @@ class SurveyView(_GridScreen):
         self.undo_btn = _btn('Undo', self.on_undo, size=14)
         self.use_btn = _btn('Use room', self.on_sample, size=14)
         self.cross = Crosshair()
-        for v in (self.info_btn, self.live, self.guide, self.sample_btn, self.photo_btn, self.finish_btn,
+        for v in (self.info_btn, self.tests_btn, self.live, self.guide, self.sample_btn, self.photo_btn, self.finish_btn,
                   self.yes_btn, self.next_btn, self.a1_btn, self.mark_btn, self.undo_btn, self.use_btn):
             self.add_subview(v)
         self.nav = theme.label('', 17, C['geo'], align=ui.ALIGN_CENTER)
@@ -1086,9 +1132,10 @@ class SurveyView(_GridScreen):
     def layout(self):
         W, H, p = self.width, self.height, 8
         self.layer_btn.frame = (p, p, W - 2 * p, 32)
-        cw = (W - 6 * p - 40) / 4.0
+        cw = (W - 7 * p - 40 - 52) / 4.0
         for i, k in enumerate(('mag', 'ble', 'snd', 'lux')):
             self.chips[k].frame = (p + i * (cw + p), 46, cw, 30)
+        self.tests_btn.frame = (W - 2 * p - 40 - 52, 46, 52, 30)
         self.info_btn.frame = (W - p - 40, 46, 40, 30)
         by = H - 2 * p - 48 - 40
         if self.ar_host is not None:
@@ -1143,6 +1190,7 @@ class SurveyView(_GridScreen):
         self.mark_btn.hidden = self.undo_btn.hidden = not corners
         self.use_btn.hidden = mode != 'scan'
         self.photo_btn.hidden = aligning
+        self.tests_btn.hidden = mode in ('scan', 'align')
         tag = self.ar_host is not None and mode == 'track'
         self.photo_btn.title = 'Tag object' if tag else 'Photo'
         self.cross.hidden = not (corners or tag)
@@ -1261,6 +1309,9 @@ class SurveyView(_GridScreen):
         if m:
             parts.append('|B| %.1f uT%s' % (m[3], '' if m[4] >= 1 else ' (calibrate)'))
         parts.append('BLE %d' % s.ble_live())
+        b = s.baro.read() if s.baro is not None else None
+        if b:
+            parts.append('%+.1f m' % b[1])
         if s.meter is not None and s.meter.running:
             r = s.meter.read()
             if r:
@@ -1680,20 +1731,111 @@ class SurveyView(_GridScreen):
                      ('arl', 'ARKit light estimate (lumens, 1000 = neutral). Not the same unit as EV.')]
         else:
             rows.append(('lux', 'Front camera exposure -> EV. Depends on where the lens points: keep it flat.'))
+        rows += [('baro', 'Barometer: pressure and relative height per sample (multi-level context). Weather '
+                          'drifts it; compare within one survey only.')]
         for k, what in rows:
             lines.append('%s\n   status: %s' % (what, caps.get(k, '?')))
+        lines.append('\nTests (button, on demand): Echo test plays three short chirps from the speaker and '
+                     'records 2 s (deleted after analysis) for reverberation and reflection distances; '
+                     'Flashlight test turns the torch on for about a second (AR mode).')
         lines.append('\nNot measured by this version:')
         for name, why in UNSUPPORTED:
             lines.append('%s: %s' % (name, why))
-        ar_on = (storage.load(APP, 'prefs.json', {}) or {}).get('ar', True)
+        prefs = storage.load(APP, 'prefs.json', {}) or {}
+        ar_on, baro_on = prefs.get('ar', True), prefs.get('baro', True)
         try:
             pick = console.alert('Sensors', '\n'.join(lines), 'OK', 'Turn AR %s' % ('off' if ar_on else 'on'),
-                                 hide_cancel_button=True)
+                                 'Turn barometer %s' % ('off' if baro_on else 'on'), hide_cancel_button=True)
         except KeyboardInterrupt:
             return
         if pick == 2:
             _set_pref('ar', not ar_on)
             console.hud_alert('AR %s for the next survey' % ('off' if ar_on else 'on'), 'success', 1.5)
+        elif pick == 3:
+            _set_pref('baro', not baro_on)
+            console.hud_alert('Barometer %s for the next survey' % ('off' if baro_on else 'on'), 'success', 1.5)
+
+    @log.bg
+    def on_tests(self, sender):
+        if self.sampler is not None:
+            console.hud_alert('Wait for the sample to finish', 'error', 1)
+            return
+        if self.selected is None:
+            console.hud_alert('Stand on (or tap) the cell you are in first', 'error', 1.2)
+            return
+        opts = ['Echo test: 3 chirps from the speaker (2 s)', 'Flashlight test: torch on ~1 s (AR)']
+        pick = dialogs.list_dialog('Test at %s' % twin.cell_name(self.selected), opts)
+        if pick is None:
+            return
+        if pick == opts[0]:
+            self.run_echo()
+        else:
+            self.run_flash()
+
+    def _where(self):
+        """Room position (x, z) and phone height above the floor, when AR knows them."""
+        me = self.canvas.me if self.ar is not None and self.tf is not None else None
+        h = None
+        if me is not None and self.ray is not None and self.floor_y is not None:
+            h = round(self.ray[0][1] - self.floor_y, 2)
+        return ([round(me[0], 2), round(me[1], 2)] if me else None), h
+
+    def run_echo(self):
+        from ptlib import extrasense
+        cell = self.selected
+        pos, h = self._where()
+        console.hud_alert('Chirping: hold the phone still, screen up, away from your body', 'success', 1.0)
+        _log.info('echo test at %s (speaker chirps, recording deleted after analysis)', twin.cell_name(cell))
+        try:
+            res = extrasense.echo_test(_path('tmp'))
+        except Exception as e:
+            _log.exception('echo test failed')
+            console.hud_alert('Echo test failed: %s' % e, 'error', 2)
+            return
+        if not res.get('ok'):
+            _log.info('echo test: %s', res.get('why'))
+            console.hud_alert('Echo test: %s' % res.get('why'), 'error', 2.5)
+            return
+        res['h'] = h
+        _log.info('echo test: RT60 %s s (%s), %d reflection(s) %s, SNR %.0f dB', res.get('rt60'), res.get('rt_how'),
+                  len(res['refl']), [r[0] for r in res['refl']], res['snr'])
+        self._add_test(cell, {'rt': res, 'pos': pos}, 'Echo: RT60 %s s, %d reflection(s)' % (
+            '%.2f' % res['rt60'] if res.get('rt60') is not None else '?', len(res['refl'])))
+
+    def run_flash(self):
+        from ptlib import extrasense
+        if self.ar is None:
+            console.hud_alert('The flashlight test needs AR: ARKit\'s light estimate sees what the torch lights',
+                              'error', 2)
+            return
+        cell = self.selected
+        pos, _ = self._where()
+        _log.info('flashlight test at %s', twin.cell_name(cell))
+        try:
+            res = extrasense.flash_test(self.ar.light)
+        except Exception as e:
+            _log.exception('flashlight test failed')
+            try:
+                extrasense.torch(False)
+            except Exception:
+                pass
+            console.hud_alert('Flashlight test failed: %s' % e, 'error', 2)
+            return
+        if not res.get('ok'):
+            console.hud_alert('Flashlight test: %s' % res.get('why'), 'error', 2)
+            return
+        _log.info('flashlight test: off %s lm, on %s lm, gain %s, drift %s', res['off'], res['on'], res['gain'],
+                  res['drift'])
+        self._add_test(cell, {'flash': res, 'pos': pos}, 'Flashlight: +%d lm%s' % (
+            res['gain'], '' if res['reliable'] else ' (room light drifted: repeat)'))
+
+    @on_main_thread
+    def _add_test(self, cell, data, msg):
+        twin.add_observation(self.space, self.session, cell, dict(data, still=True, flat=None))
+        save_space(self.space)
+        console.hud_alert(msg, 'success', 1.6)
+        self.overlay_dirty = True
+        self.paint()
 
     @log.bg
     def on_photo(self, sender):

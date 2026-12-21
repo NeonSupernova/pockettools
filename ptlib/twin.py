@@ -33,6 +33,8 @@ LAYERS = {
     # ARKit's own ambient estimate (lumens, 1000 = neutral): a different quantity from EV, never mixed
     'arl': {'name': 'Light (ARKit estimate)', 'unit': 'lm', 'tol': 250.0, 'abs': 300.0, 'fmt': '%.0f'},
     'ble': {'name': 'Bluetooth', 'unit': 'dBm', 'tol': 8.0, 'abs': 4.0, 'fmt': '%.0f'},
+    # echo test: reverberation time from a speaker chirp (phone speaker/mic, so a rough figure)
+    'rt': {'name': 'Reverberation (RT60)', 'unit': 's', 'tol': 0.15, 'abs': 0.2, 'fmt': '%.2f'},
 }
 STATUSES = ('measured', 'corroborated', 'estimated', 'hypothesized', 'conflicted', 'unknown')
 ELECTRONIC = ('computer', 'laptop', 'monitor', 'screen', 'display', 'television', 'tv', 'keyboard',
@@ -81,7 +83,8 @@ def _value(o, layer):
     v = o.get(layer)
     if not v:
         return None
-    return {'mag': v.get('b'), 'snd': v.get('avg'), 'lux': v.get('ev'), 'arl': v.get('lm')}.get(layer)
+    return {'mag': v.get('b'), 'snd': v.get('avg'), 'lux': v.get('ev'), 'arl': v.get('lm'),
+            'rt': v.get('rt60')}.get(layer)
 
 
 def _ok(o):
@@ -187,12 +190,14 @@ def coverage(space, sessions=None):
 def layers_present(space):
     have = set()
     for o in space['obs']:
-        for k in ('mag', 'snd', 'lux', 'arl', 'ble'):
+        for k in ('mag', 'snd', 'lux', 'arl', 'ble', 'rt', 'flash', 'baro'):
             if o.get(k):
                 have.add(k)
         if o.get('photo') or o.get('labels'):
             have.add('objects')
-    return [k for k in ('mag', 'ble', 'snd', 'lux', 'arl', 'objects') if k in have]
+    if space.get('objects'):
+        have.add('objects')
+    return [k for k in ('mag', 'ble', 'snd', 'lux', 'arl', 'rt', 'flash', 'baro', 'objects') if k in have]
 
 
 def ble_devices(space, sessions=None):
@@ -381,6 +386,65 @@ def object_evidence(space, ob):
     return {'facts': facts, 'inferred': inferred, 'verify': 'Suggested verification: ' + verify}
 
 
+def _seg_dist(p, a, b):
+    ax, az = a
+    bx, bz = b
+    dx, dz = bx - ax, bz - az
+    L2 = dx * dx + dz * dz
+    t = 0.0 if L2 == 0 else max(-0.15, min(1.15, ((p[0] - ax) * dx + (p[1] - az) * dz) / L2))
+    return math.hypot(p[0] - ax - t * dx, p[1] - az - t * dz)
+
+
+def echo_check(space, ob):
+    """Compare an echo test's reflections with the room geometry around where it was run.
+
+    -> [{'dist', 'level', 'match': surface name or None, 'surface_dist', 'status'}]. A reflection
+    that matches a measured surface's distance is corroborated (two independent modalities);
+    anything else is a hypothesis (furniture, an unmeasured surface, or a spurious peak)."""
+    e = ob.get('rt') or {}
+    geo = space.get('geo') or {}
+    surf = []
+    pos, h = ob.get('pos'), e.get('h')
+    if pos:
+        for w in geo.get('walls', []):
+            surf.append(('wall %s' % w.get('side', '?'), _seg_dist(pos, w['a'], w['b'])))
+        if h:
+            surf.append(('floor', h))
+            if geo.get('height'):
+                surf.append(('ceiling', geo['height'] - h))
+    out = []
+    for dist, level in e.get('refl', []):
+        best = min(surf, key=lambda s: abs(s[1] - dist)) if surf else None
+        ok = best is not None and abs(best[1] - dist) <= max(0.2, 0.1 * dist)
+        out.append({'dist': dist, 'level': level, 'match': best[0] if ok else None,
+                    'surface_dist': round(best[1], 2) if ok else None,
+                    'status': 'corroborated' if ok else 'hypothesized'})
+    return out
+
+
+def echo_lines(space, ob):
+    """Readable summary of one echo test (inspector / insights)."""
+    e = ob.get('rt') or {}
+    out = []
+    if e.get('rt60') is not None:
+        out.append('Reverberation RT60 %.2f s (%s, speaker chirp; ESTIMATED: phone speaker and mic are not '
+                   'calibrated)' % (e['rt60'], e.get('rt_how', '')))
+    else:
+        out.append('Reverberation: not measurable (%s)' % (e.get('rt_how') or 'no decay'))
+    for r in echo_check(space, ob):
+        if r['match']:
+            out.append('Reflection at %.2f m (%+.0f dB): matches the %s at %.2f m from where you stood: CORROBORATED'
+                       % (r['dist'], r['level'], r['match'], r['surface_dist']))
+        else:
+            out.append('Reflection at %.2f m (%+.0f dB): no measured surface there: HYPOTHESIZED (furniture, '
+                       'an unmeasured surface, or noise)' % (r['dist'], r['level']))
+    if not e.get('refl'):
+        out.append('No distinct reflection between 0.3 and 6 m (absorbent or open space, or masked by reverberation)')
+    if not ob.get('pos'):
+        out.append('No AR position: reflections could not be compared with the room geometry')
+    return out
+
+
 def _near(cell, region, pad=1):
     c0, r0, c1, r1 = region['bbox']
     return c0 - pad <= cell[0] <= c1 + pad and r0 - pad <= cell[1] <= r1 + pad
@@ -480,6 +544,33 @@ def insights(space):
                                                               if reg['open'] else '')
                     + ' Evidence: %s.' % ', '.join(reg['support']),
                     'cells': reg['cells'], 'status': reg['status']})
+    echoes = [o for o in space['obs'] if o.get('rt')]
+    if echoes:
+        rts = sorted(o['rt']['rt60'] for o in echoes if o['rt'].get('rt60') is not None)
+        checks = [r for o in echoes for r in echo_check(space, o)]
+        good = sum(1 for r in checks if r['status'] == 'corroborated')
+        out.append({'title': 'Acoustics: %d echo test%s' % (len(echoes), 's' * (len(echoes) > 1)),
+                    'detail': ('RT60 %s s%s. ' % ('%.2f' % rts[len(rts) // 2] if rts else '?',
+                                                ' (median, range %.2f–%.2f)' % (rts[0], rts[-1]) if len(rts) > 1 else '')
+                               if rts else 'Reverberation not measurable. ') +
+                    '%d of %d reflections match measured surfaces; the rest are hypotheses.' % (good, len(checks)),
+                    'cells': [tuple(o['cell']) for o in echoes], 'status': 'corroborated' if good else 'estimated'})
+    flashes = [o for o in space['obs'] if o.get('flash')]
+    if flashes:
+        out.append({'title': 'Flashlight response: %d test%s' % (len(flashes), 's' * (len(flashes) > 1)),
+                    'detail': '; '.join('%s: +%d lm (%s)' % (_cname(o['cell']), o['flash']['gain'],
+                                                             'reliable' if o['flash']['reliable'] else 'room light drifted')
+                                        for o in flashes) +
+                    '. Strong response: near or bright surfaces, or a dark room. Relative only.',
+                    'cells': [tuple(o['cell']) for o in flashes], 'status': 'estimated'})
+    baro = [o['baro'] for o in space['obs'] if o.get('baro')]
+    if baro:
+        span = max(b['rel'] for b in baro) - min(b['rel'] for b in baro)
+        out.append({'title': 'Elevation: %s' % ('one level' if span < 1.5 else 'samples span %.1f m' % span),
+                    'detail': 'Barometer: %d sample(s), %.2f kPa mean, relative height range %.2f m. Pressure drifts '
+                              'with the weather; only changes within one survey mean anything.' % (
+                                  len(baro), sum(b['kpa'] for b in baro) / len(baro), span),
+                    'cells': [], 'status': 'measured' if span < 1.5 else 'estimated'})
     for layer in ('mag', 'snd', 'lux', 'arl'):
         bad = [k for k, s in cell_stats(space, layer).items() if s['status'] == 'conflicted']
         if bad:
@@ -537,10 +628,12 @@ def export(space, include_photos=False):
         'candidates': [dict(r, cells=[list(c) for c in r['cells']], peak=list(r['peak'])) for r in candidates(space)],
         'cells': dict((layer, dict(('%d,%d' % k, {'value': v['value'], 'status': v['status'], 'n': v['n']})
                                    for k, v in grid(space, layer).items() if v['status'] != 'unknown'))
-                      for layer in ('mag', 'snd', 'lux', 'arl')),
+                      for layer in ('mag', 'snd', 'lux', 'arl', 'rt')),
+        'echo': [dict(obs=o['id'], cell=o['cell'], checks=echo_check(space, o)) for o in space['obs'] if o.get('rt')],
     }
     return {'format': 'omnitwin-lite/1', 'exported': time.time(),
-            'note': 'Geometry is the floor grid, sized by hand or from ARKit wall/floor planes (see '
+            'note': 'Echo (rt), flashlight (flash) and barometer (baro) readings are phone-speaker/mic, torch and '
+                    'pressure-sensor estimates, not calibrated measurements. Geometry is the floor grid, sized by hand or from ARKit wall/floor planes (see '
                     'geometry: measured walls vs estimated sides). Values are partial '
                     'observations; estimated cells are interpolated; unknown cells were not measured.',
             'space': dict((k, space[k]) for k in ('id', 'name', 'w', 'd', 'cell', 'cols', 'rows', 'created')),
