@@ -510,9 +510,9 @@ class _GridScreen(ui.View):
             cv.data = twin.grid(s, key)
             vals = [d['value'] for d in cv.data.values() if d['status'] in ('measured', 'conflicted')]
             if vals:
-                cv.vmin, cv.vmax = min(vals), max(vals)
+                cv.vmin, cv.vmax = twin.display_range(key, vals)  # noise in a uniform room stays pale
                 f = twin.LAYERS['ble' if self.layer == 'ble' else self.layer]['fmt']
-                lg.lo, lg.hi = f % cv.vmin, f % cv.vmax
+                lg.lo, lg.hi = f % min(vals), f % max(vals)
                 lg.unit = twin.LAYERS['ble' if self.layer == 'ble' else self.layer]['unit']
             kinds = {'mag': ('mag',), 'snd': ('snd',), 'ble': ('ble',), 'lux': (), 'arl': ()}[self.layer]
             cv.regions = [r for r in twin.candidates(s) if r['kind'] in kinds and
@@ -626,7 +626,8 @@ class SpaceView(_GridScreen):
         self.inspector.text_color = C['text']
         self.inspector.font = ('<system>', 13)
         self.inspector.corner_radius = 10
-        self.btns = [_btn('Insights', self.on_insights), _btn('Note', self.on_note), _btn('Export', self.on_export)]
+        self.btns = [_btn('Insights', self.on_insights), _btn('3D', self.on_3d), _btn('Note', self.on_note),
+                     _btn('Export', self.on_export)]
         for v in [self.survey_btn, self.inspector] + self.btns:
             self.add_subview(v)
         self.selected = None
@@ -789,6 +790,79 @@ class SpaceView(_GridScreen):
 
     def on_survey(self, sender):
         self.navigation_view.push_view(SurveyView(self, self.space))
+
+    def on_3d(self, sender):
+        from ptlib import scene3d
+        if not scene3d.available():
+            console.hud_alert('SceneKit is not available', 'error', 1.5)
+            return
+        self.navigation_view.push_view(TwinViewer(self.space, self.layer, self.ble_uid))
+
+
+@log.instrument
+class TwinViewer(_GridScreen):
+    """Orbit / pan / pinch around the twin in 3D (SceneKit). Same layers and evidence rules as 2D."""
+
+    def __init__(self, space, layer='mag', ble_uid=None):
+        super().__init__()
+        self.setup(space)
+        self.name = '3D view'
+        self.layer, self.ble_uid = layer if layer not in ('objects', 'changes') else 'mag', ble_uid
+        self.show = {'walls': True, 'samples': True}
+        self.canvas.hidden = True  # the 2D grid is not used here; the layer button and legend are
+        self.host = ui.View(background_color=C['bg'])
+        self.host.corner_radius = 10
+        self.notes = theme.label('', 11, C['muted'], align=ui.ALIGN_LEFT, lines=0)
+        for v in (self.host, self.notes):
+            self.add_subview(v)
+        self.right_button_items = [ui.ButtonItem(title='Samples', action=lambda s: self.toggle('samples')),
+                                   ui.ButtonItem(title='Walls', action=lambda s: self.toggle('walls'))]
+        from ptlib import scene3d
+        self.scene = scene3d.Scene3D(self.host, C['bg'])
+        self.started = False
+        self.watch = Ticker(0.3, self.tick, self)
+        self.watch.start()
+
+    def layout(self):
+        W, H, p = self.width, self.height, 8
+        self.layer_btn.frame = (p, p, W - 2 * p, 36)
+        self.host.frame = (p, 52, W - 2 * p, H - 52 - 104)
+        self.legend.frame = (p, H - 98, W - 2 * p, 30)
+        self.notes.frame = (p + 2, H - 66, W - 2 * p - 4, 62)
+
+    def tick(self):
+        if not self.started and self.host.width > 0:
+            self.started = True
+            if self.scene.start():
+                self.redraw()
+            else:
+                self.notes.text = '3D view unavailable: %s' % self.scene.error
+        close_offscreen_surveys()
+
+    def toggle(self, what):
+        self.show[what] = not self.show[what]
+        console.hud_alert('%s %s' % (what.title(), 'shown' if self.show[what] else 'hidden'), 'success', 0.8)
+        self.redraw()
+
+    def after_layer(self):
+        if self.layer in ('objects', 'changes'):
+            console.hud_alert('That layer is 2D only', 'error', 1.2)
+            self.layer = 'mag'
+        self.redraw()
+
+    def redraw(self):
+        from ptlib import twin3d
+        self.paint()  # updates the layer button and legend
+        spec = twin3d.scene_spec(self.space, self.layer, C, self.ble_uid, self.show['walls'], self.show['samples'])
+        self.scene.render(spec)
+        self.notes.text = ' '.join(spec['notes']) + '  One finger orbits, two pan, pinch zooms.'
+
+    def cell_tapped(self, cell):
+        pass
+
+    def stop(self):
+        self.watch.stop()
+        self.scene.stop()
 
 
 def geometry_line(s):

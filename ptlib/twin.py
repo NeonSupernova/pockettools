@@ -138,6 +138,20 @@ def cell_stats(space, layer, sessions=None):
     return out
 
 
+def display_range(layer, values):
+    """(lo, hi) for colour scales and bar heights, never narrower than a meaningful span for
+    the layer, so sensor noise in a uniform room is not drawn as structure."""
+    if not values:
+        return None, None
+    lo, hi = min(values), max(values)
+    spec = _spec(layer)
+    span = max(spec['abs'], 2 * spec['tol'])
+    if hi - lo < span:
+        mid = (hi + lo) / 2.0
+        lo, hi = mid - span / 2.0, mid + span / 2.0
+    return lo, hi
+
+
 def estimate(stats, cell, radius=2.0):
     """Inverse-distance estimate for an unmeasured cell from measured neighbours, or None."""
     near = []
