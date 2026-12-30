@@ -154,7 +154,7 @@ def squares(cx, cy, r, n, size, lit, alpha_on, alpha_off):
     for i in range(n):
         a = TOP + TAU * i / n
         x, y = cx + r * math.cos(a) - size / 2, cy + r * math.sin(a) - size / 2
-        (on if i < lit else off).append(ui.Path.rect(x, y, size, size))
+        (on if i < lit else off).append_path(ui.Path.rect(x, y, size, size))
     ui.set_color(ink(alpha_on))
     on.fill()
     off.line_width = 0.6
@@ -166,7 +166,7 @@ def dots(cx, cy, r, n, alpha, size=1.4):
     p = ui.Path()
     for i in range(n):
         a = TOP + TAU * i / n
-        p.append(ui.Path.oval(cx + r * math.cos(a) - size / 2, cy + r * math.sin(a) - size / 2, size, size))
+        p.append_path(ui.Path.oval(cx + r * math.cos(a) - size / 2, cy + r * math.sin(a) - size / 2, size, size))
     ui.set_color(ink(alpha))
     p.fill()
 
@@ -208,8 +208,8 @@ def radial_labels(cx, cy, r, labels, size, alpha, offset=0.0):
     for i, s in enumerate(labels):
         a = TOP + offset + TAU * i / n
         with ui.GState():
-            ui.concat(ui.Transform.translation(cx + r * math.cos(a), cy + r * math.sin(a)))
-            ui.concat(ui.Transform.rotation(a + math.pi / 2))
+            ui.concat_ctm(ui.Transform.translation(cx + r * math.cos(a), cy + r * math.sin(a)))
+            ui.concat_ctm(ui.Transform.rotation(a + math.pi / 2))
             text(s, -30, -size * 0.7, 60, size * 1.6, size, alpha)
 
 
@@ -546,7 +546,7 @@ class CounterView(ui.View):
         p = ui.Path()
         for x, y, b in self.stars:
             s = 0.6 + b * 1.1
-            p.append(ui.Path.oval(x * W, y * H, s, s))
+            p.append_path(ui.Path.oval(x * W, y * H, s, s))
         ui.set_color(ink(0.18))
         p.fill()
         n = len(self.d['counters'])
