@@ -47,10 +47,11 @@ LIB = ('ptlib.theme', 'ptlib.storage', 'ptlib.ticker', 'ptlib.haptics', 'ptlib.g
        'ptlib.vision', 'ptlib.imgcanvas', 'ptapps.tagger', 'ptlib.elec',
        'ptlib.pydeps', 'ptlib.mediatags', 'ptlib.savefile', 'ptlib.mp4edit',
        'ptlib.twin', 'ptlib.camlight',
-       'ptlib.roomgeo', 'ptlib.arkit', 'ptlib.twin3d', 'ptlib.scene3d')
+       'ptlib.roomgeo', 'ptlib.arkit', 'ptlib.twin3d', 'ptlib.scene3d', 'ptlib.hud')
 APPS = [
     ('volley', 'Volleyball', 'ptapps.volleyball', 'Score, serve/rotation, timeouts, subs, player stats'),
-    ('count', 'Counter', 'ptapps.counter', 'Sci-fi HUD: many tallies and date/time countdowns'),
+    ('count', 'Counter', 'ptapps.counter', 'Animated HUD tallies: step, goal, undo, 24 h activity'),
+    ('cdown', 'Countdown', 'ptapps.countdown', 'Count down to a date & time: repeats, end alerts'),
     ('grades', 'Grades', 'ptapps.grades', 'Weighted grades, history graphs, GPA projection'),
     ('net', 'Network Scan', 'ptapps.netscan', 'Subnet sweep, open ports, latency graph'),
     ('ble', 'BLE Scan', 'ptapps.blescan', 'Advertisers, live RSSI graph, adv data'),
