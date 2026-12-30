@@ -215,22 +215,31 @@ class Gauge(ui.View):
         text(spaced(name)[:14], 0, H - 20, W, 12, 8, 0.8)
 
 
-class GaugeStrip(ui.ScrollView):
+class GaugeStrip(ui.View):
+    """Horizontally scrolling row of Gauges (a View wrapping a ScrollView: Pythonista only
+    allows subclassing ui.View)."""
+
     def __init__(self, owner):
         super().__init__()
         self.owner = owner
         self.background_color = None
-        self.shows_horizontal_scroll_indicator = False
+        self.sv = ui.ScrollView()
+        self.sv.background_color = None
+        self.sv.shows_horizontal_scroll_indicator = False
+        self.add_subview(self.sv)
         self.gauges = []
+
+    def layout(self):
+        self.place()
 
     def sync(self, items, sel):
         n = len(items) + 1
         while len(self.gauges) < n:
             g = Gauge(self.owner, len(self.gauges))
             self.gauges.append(g)
-            self.add_subview(g)
+            self.sv.add_subview(g)
         while len(self.gauges) > n:
-            self.remove_subview(self.gauges.pop())
+            self.sv.remove_subview(self.gauges.pop())
         for i, g in enumerate(self.gauges):
             g.index = i
             g.c = items[i] if i < n - 1 else None
@@ -241,9 +250,10 @@ class GaugeStrip(ui.ScrollView):
     def place(self):
         gw, p = 92, 8
         gh = max(60, self.height)
+        self.sv.frame = (0, 0, self.width, gh)
         for i, g in enumerate(self.gauges):
             g.frame = (p + i * (gw + p), 0, gw, gh)
-        self.content_size = (p + len(self.gauges) * (gw + p), gh)
+        self.sv.content_size = (p + len(self.gauges) * (gw + p), gh)
 
     def redraw(self, pred=None):
         for g in self.gauges:
