@@ -44,7 +44,7 @@ AUTO_UPDATE = True
 DEV_RELOAD = True  # re-import modules on each open so edits apply without restarting Pythonista
 # ptlib.log is deliberately absent: reloading it would orphan faulthandler's open file.
 LIB = ('ptlib.theme', 'ptlib.storage', 'ptlib.ticker', 'ptlib.haptics', 'ptlib.graph',
-       'ptlib.vision', 'ptlib.imgcanvas', 'ptapps.tagger', 'ptlib.elec',
+       'ptlib.vision', 'ptlib.imgcanvas', 'ptapps.tagger', 'ptlib.elec', 'ptlib.eplot',
        'ptlib.pydeps', 'ptlib.mediatags', 'ptlib.savefile', 'ptlib.mp4edit',
        'ptlib.twin', 'ptlib.camlight',
        'ptlib.roomgeo', 'ptlib.arkit', 'ptlib.twin3d', 'ptlib.scene3d', 'ptlib.hud')
@@ -57,7 +57,7 @@ APPS = [
     ('ble', 'BLE Scan', 'ptapps.blescan', 'Advertisers, live RSSI graph, adv data'),
     ('classify', 'Classify', 'ptapps.classify', 'On-device image labels and object detection'),
     ('tag', 'Tagger', 'ptapps.tagger', 'Camera: box objects, tag them, save a labelled library'),
-    ('elec', 'Electrical', 'ptapps.electric', 'Wire gauge (drop + ampacity), fuse, Ohm\'s law, clamp meter'),
+    ('elec', 'Electrical', 'ptapps.electric', 'Wire gauge, Ohm\'s wheel, resistors, colour code, RC, AC phasors, RLC, battery, LED, all graphed'),
     ('twin', 'OmniTwin', 'ptapps.omnitwin', 'Multi-sensor room twin: magnetic, Bluetooth, sound, light, objects'),
     ('chess', 'Chess Clock', 'ptapps.chessclock', 'Two players, one phone: presets, increment/delay, handicaps'),
     ('dl', 'Downloader', 'ptapps.ytdl', 'yt-dlp: video, music (full tags) and .m4b audiobooks with chapters'),
