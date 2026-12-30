@@ -21,7 +21,7 @@ On every launch a background thread asks GitHub for the head of `main` (ETag-con
 | App | Notes |
 |---|---|
 | Volleyball | **Team** → add a team, then players (jersey #, name, position). **New** picks the team and you tap the starting six in serve order. Court cells show number + name; `SUB ⇄#4` marks a player who came in for #4. The **bench** strip under the court lists everyone not on court (`only for #4` = may only return for #4). Sub: tap `Sub`, tap the player going OUT, tap the green bench player coming IN (`+ #` for someone not on the roster). Pairing and subs-per-set limit are warned, not blocked. Tap a score half to award a rally; tap a player, then a stat: Kill/Ace/Block score for home, Err for away, Dig is stat-only. Serve and rotation are automatic; `Serve ⇄` fixes the server without rotating. Stats lists names and every substitution. Autosaves every action. |
-| Counter | Big `+`; tap a row to select, tap the selected row to rename, swipe to delete. |
+| Counter | Sci-fi HUD dial. Any number of tallies (step, goal, undo, 24 h activity) and countdowns to a date and time (days/h/m/s, progress, T+ once passed). Tap a gauge in the bottom strip to switch, + NEW to add, ⋯ to rename/edit/reorder/delete. |
 | Grades | Classes are weighted (weight = % of final) or points-based. Add future work with a blank score to get floor/ceiling and "need on rest". Scale and prior GPA/credits under `Scale`. |
 | Network Scan | Single-threaded TCP-connect sweep (no ICMP on iOS), 64 connects in flight. Tap a host for a live latency graph. Allow Local Network on first run. |
 | BLE Scan | Raw CoreBluetooth via objc_util. Rescans every 2 s for fresh RSSI. Tap rows to pin them to the graph; ⓘ shows adv data. |
