@@ -50,7 +50,7 @@ LIB = ('ptlib.theme', 'ptlib.storage', 'ptlib.ticker', 'ptlib.haptics', 'ptlib.g
        'ptlib.roomgeo', 'ptlib.arkit', 'ptlib.twin3d', 'ptlib.scene3d', 'ptlib.hud')
 APPS = [
     ('volley', 'Volleyball', 'ptapps.volleyball', 'Score, serve/rotation, timeouts, subs, player stats'),
-    ('count', 'Counter', 'ptapps.counter', 'Animated HUD tallies: step, goal, undo, 24 h activity'),
+    ('count', 'Counter', 'ptapps.counter', 'Named tallies with clicks over 1 h, 24 h, 7 d, 30 d'),
     ('cdown', 'Countdown', 'ptapps.countdown', 'Count down to a date & time: repeats, end alerts'),
     ('grades', 'Grades', 'ptapps.grades', 'Weighted grades, history graphs, GPA projection'),
     ('net', 'Network Scan', 'ptapps.netscan', 'Subnet sweep, open ports, latency graph'),
