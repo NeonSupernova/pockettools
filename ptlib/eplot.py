@@ -498,8 +498,59 @@ def draw_network(W, H, s):
         _line(xl - 19, (top + bot) / 2 + 8, xl - 9, (top + bot) / 2 + 8, theme.TEXT, 3)
 
 
+# ---------------------------------------------------------------- stacked columns
+def draw_columns(W, H, s):
+    """cats: x labels; stacks: [(name, color, [values per cat])]; yunit; empty: text when all zero."""
+    _panel(W, H, s.get('title'))
+    cats = s.get('cats', [])
+    stacks = [st for st in s.get('stacks', []) if any(st[2])]
+    n = len(cats)
+    if not n:
+        return
+    L, R, T, B = 34, 10, 40, 18
+    pw, ph = W - L - R, H - T - B
+    totals = [sum(st[2][i] for st in stacks) for i in range(n)]
+    top = max(totals + [0])
+    if top <= 0:
+        _text(s.get('empty', 'nothing logged yet'), 0, T + ph / 2 - 8, W, 16, 11, align=ui.ALIGN_CENTER)
+    ticks = nice_ticks(0, top * 1.08 if top > 0 else 1, 3)
+    ymax = max(ticks[-1], top) if ticks else 1
+
+    def Y(v):
+        return T + ph - v / ymax * ph
+
+    for v in ticks:
+        y = Y(v)
+        _line(L, y, L + pw, y, theme.PANEL_HI, 0.5)
+        _text(_fmt(v), 0, y - 7, L - 4, 14, 9, align=ui.ALIGN_RIGHT)
+    bw = pw / float(n)
+    hi = s.get('highlight')
+    for i in range(n):
+        base = 0.0
+        x = L + i * bw + max(1.0, bw * 0.15)
+        w = max(1.0, bw * 0.7)
+        for name, col, vals in stacks:
+            v = vals[i]
+            if v > 0:
+                ui.set_color(col)
+                ui.Path.rect(x, Y(base + v), w, Y(base) - Y(base + v)).fill()
+                base += v
+        if n <= 31 and (n <= 14 or i % 2 == (n - 1) % 2):
+            _text(cats[i], L + i * bw - 4, H - 15, bw + 8, 12, 8, theme.TEXT if i == hi else theme.MUTED,
+                  ui.ALIGN_CENTER)
+    x = 10
+    for name, col, vals in stacks[:8]:
+        tw = len(name) * 5.4 + 4
+        if x + tw + 12 > W - 6:
+            break
+        ui.set_color(col)
+        ui.Path.rect(x, 25, 8, 8).fill()
+        _text(name, x + 10, 22, tw + 2, 14, 9)
+        x += tw + 18
+
+
 DRAW = {'xy': draw_xy, 'wheel': draw_wheel, 'phasor': draw_phasor, 'triangle': draw_triangle,
-        'bars': draw_bars, 'resistor': draw_resistor, 'network': draw_network}
+        'bars': draw_bars, 'columns': draw_columns, 'resistor': draw_resistor, 'network': draw_network}
 
 
 class Figure(ui.View):

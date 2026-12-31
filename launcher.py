@@ -47,11 +47,12 @@ LIB = ('ptlib.theme', 'ptlib.storage', 'ptlib.ticker', 'ptlib.haptics', 'ptlib.g
        'ptlib.vision', 'ptlib.imgcanvas', 'ptapps.tagger', 'ptlib.elec', 'ptlib.eplot',
        'ptlib.pydeps', 'ptlib.mediatags', 'ptlib.savefile', 'ptlib.mp4edit',
        'ptlib.twin', 'ptlib.camlight',
-       'ptlib.roomgeo', 'ptlib.arkit', 'ptlib.twin3d', 'ptlib.scene3d', 'ptlib.hud')
+       'ptlib.roomgeo', 'ptlib.arkit', 'ptlib.twin3d', 'ptlib.scene3d', 'ptlib.hud', 'ptlib.fitness')
 APPS = [
     ('volley', 'Volleyball', 'ptapps.volleyball', 'Score, serve/rotation, timeouts, subs, player stats'),
     ('count', 'Counter', 'ptapps.counter', 'Named tallies with clicks over 1 h, 24 h, 7 d, 30 d'),
     ('cdown', 'Countdown', 'ptapps.countdown', 'Count down to a date & time: repeats, end alerts'),
+    ('fit', 'Fitness', 'ptapps.fitness', 'Cardio, calisthenics skill trees, strength, mobility, sports; Apple Health sync'),
     ('grades', 'Grades', 'ptapps.grades', 'Weighted grades, history graphs, GPA projection'),
     ('net', 'Network Scan', 'ptapps.netscan', 'Subnet sweep, open ports, latency graph'),
     ('ble', 'BLE Scan', 'ptapps.blescan', 'Advertisers, live RSSI graph, adv data'),
