@@ -22,7 +22,7 @@ import clipboard
 import webbrowser
 from objc_util import on_main_thread
 
-from ptlib import theme, storage, log, haptics, eplot
+from ptlib import theme, storage, log, haptics, eplot, moves
 from ptlib import fitness as F
 
 _log = log.get('fitness')
@@ -295,7 +295,7 @@ class SportsTab(MinutesTab):
 
 # ---------------------------------------------------------------- skill tree
 class TreeView(ui.View):
-    CH, GAP = 62, 30
+    CH, GAP = 70, 30
 
     def __init__(self, tab):
         super().__init__()
@@ -352,7 +352,16 @@ class TreeView(ui.View):
             ui.set_color(col)
             box.stroke()
             unit = 's' if kind == 'hold' else ''
-            ui.draw_string(name, rect=(x + 6, y + 5, w - 12, 30), font=(theme.BOLD, 10),
+            an = moves.ANIMS.get(nid)
+            tw = min(44.0, w * 0.36)
+            if an is not None:
+                with ui.GState():
+                    ui.concat_ctm(ui.Transform.translation(x + w - tw - 3, y + 4))
+                    dim = s == 'locked'
+                    moves.draw(an, moves.key_time(an), tw, 36, fg=theme.MUTED if dim else theme.TEXT,
+                               far='#3a424c' if dim else '#6b7580', prop='#343c46', pad=2,
+                               accent=theme.MUTED if dim else theme.AMBER)
+            ui.draw_string(name, rect=(x + 6, y + 5, w - tw - 10, 40), font=(theme.BOLD, 10),
                            color=theme.TEXT if s != 'locked' else theme.MUTED)
             if s == 'locked':
                 need = [F.NODES[r][0] for r in req if st.get(r, F.node_state(r, best)) != 'mastered']
@@ -403,7 +412,7 @@ class SkillsTab(ui.View):
         self.sv.background_color = theme.BG
         self.tree = TreeView(self)
         self.sv.add_subview(self.tree)
-        self.legend = theme.label('green = mastered · amber = train now · grey = locked · tap a step to log',
+        self.legend = theme.label('green = mastered · amber = train now · grey = locked · tap a step to see how',
                                   10, theme.MUTED)
         for v in (self.goal_btn, self.log_btn, self.head, self.sv, self.legend):
             self.add_subview(v)
@@ -436,6 +445,144 @@ class SkillsTab(ui.View):
             self.head.text = 'Pick a calisthenics goal to see its skill tree.\nLog sets by tapping each step.'
         self.layout()
         self.tree.set_needs_display()
+
+
+
+class MoveView(ui.View):
+    """Looping stick-figure demo of one skill."""
+
+    def __init__(self):
+        super().__init__()
+        self.background_color = theme.PANEL
+        self.corner_radius = 10
+        self.anim = None
+        self.title = ''
+        self.sub = ''
+        self.hi = False
+        self.t0 = time.time()
+        self.update_interval = 1 / 30.0
+
+    def set(self, nid, hi=False):
+        self.anim = moves.ANIMS.get(nid)
+        self.title = F.NODES[nid][0] if nid in F.NODES else ''
+        self.sub = self.anim.note if self.anim else ''
+        self.hi = hi
+        self.t0 = time.time()
+        self.set_needs_display()
+
+    def update(self):
+        if self.on_screen and self.anim is not None:
+            self.set_needs_display()
+
+    def draw(self):
+        W, H = self.width, self.height
+        if self.hi:
+            b = ui.Path.rounded_rect(1, 1, W - 2, H - 2, 10)
+            b.line_width = 2
+            ui.set_color(theme.AMBER)
+            b.stroke()
+        ui.draw_string(self.title, rect=(8, 6, W - 16, 30), font=(theme.BOLD, 12),
+                       color=theme.AMBER if self.hi else theme.TEXT, alignment=ui.ALIGN_CENTER)
+        if self.anim is not None:
+            with ui.GState():
+                ui.concat_ctm(ui.Transform.translation(0, 30))
+                moves.draw(self.anim, time.time() - self.t0, W, H - 72, pad=8)
+        ui.draw_string(self.sub, rect=(8, H - 38, W - 16, 34), font=(theme.FONT, 10), color=theme.MUTED,
+                       alignment=ui.ALIGN_CENTER)
+
+    def layout(self):
+        self.set_needs_display()
+
+
+@log.instrument
+class SkillDetail(ui.View):
+    """One skill: its animation beside an easier or harder step, stats, cue and Log a set."""
+
+    def __init__(self, app, nid):
+        super().__init__()
+        self.app, self.nid = app, nid
+        self.name = F.NODES[nid][0]
+        self.background_color = theme.BG
+        self.left = MoveView()
+        self.right = MoveView()
+        self.info = theme.label('', 12, theme.TEXT, align=ui.ALIGN_LEFT, lines=0)
+        self.cmp_lbl = theme.label('Compare with:', 11, theme.MUTED, align=ui.ALIGN_LEFT)
+        self.chips = ui.ScrollView()
+        self.chips.shows_horizontal_scroll_indicator = False
+        self.log_btn = theme.button('+ Log a set', lambda s: self.app.log_set_for(self.nid, self),
+                                    bg=theme.PANEL_HI, fg=theme.AMBER, size=16)
+        for v in (self.left, self.right, self.info, self.cmp_lbl, self.chips, self.log_btn):
+            self.add_subview(v)
+        easier = list(F.NODES[nid][3])
+        harder = [n for n, v in F.NODES.items() if nid in v[3]]
+        self.related = [('easier', n) for n in easier] + [('harder', n) for n in harder]
+        self.chip_btns = []
+        for kind, n in self.related:
+            b = ui.Button(title=('◀ ' if kind == 'easier' else '▶ ') + F.NODES[n][0])
+            b.font = (theme.FONT, 12)
+            b.corner_radius = 13
+            b.name = n
+            b.action = self.on_chip
+            self.chip_btns.append(b)
+            self.chips.add_subview(b)
+        self.cmp = self.related[0][1] if self.related else None
+        self.right.set(nid, hi=True)
+        self.refresh()
+
+    def on_chip(self, sender):
+        self.cmp = None if self.cmp == sender.name else sender.name
+        self.refresh()
+        self.layout()
+
+    def refresh(self):
+        nid = self.nid
+        name, kind, target, req, cue = F.NODES[nid]
+        best = F.bests(self.app.entries)
+        st = F.node_state(nid, best)
+        unit = ' s hold' if kind == 'hold' else ' reps'
+        lines = ['%s · target %d%s · your best %d%s' % (
+            {'mastered': '✓ Mastered', 'available': 'Train now', 'locked': '🔒 Locked'}[st],
+            target, unit, best.get(nid, 0), unit), cue]
+        if req:
+            lines.append('Builds on: ' + ', '.join('%s%s' % (F.NODES[r][0], ' ✓' if F.node_state(r, best) == 'mastered'
+                                                              else '') for r in req))
+        if st == 'locked':
+            lines.append('You can still log it if you already train it.')
+        self.info.text = '\n'.join(lines)
+        if self.cmp:
+            self.left.set(self.cmp)
+        for b in self.chip_btns:
+            on = b.name == self.cmp
+            b.background_color = theme.AMBER if on else theme.PANEL
+            b.tint_color = theme.BG if on else theme.TEXT
+
+    def layout(self):
+        W, H, p = self.width, self.height, 8
+        ph = min(380.0, max(220.0, H * 0.5))
+        if self.cmp:
+            half = (W - 3 * p) / 2.0
+            self.left.hidden = False
+            self.left.frame = (p, p, half, ph)
+            self.right.frame = (2 * p + half, p, half, ph)
+        else:
+            self.left.hidden = True
+            self.right.frame = (p, p, W - 2 * p, ph)
+        y = p + ph + p
+        if self.related:
+            self.cmp_lbl.frame = (p + 2, y, W, 14)
+            y += 16
+            x = p
+            for b in self.chip_btns:
+                w = len(b.title) * 6.6 + 22
+                b.frame = (x, 0, w, 28)
+                x += w + 6
+            self.chips.frame = (0, y, W, 30)
+            self.chips.content_size = (x + p, 30)
+            y += 36
+        else:
+            self.cmp_lbl.frame = self.chips.frame = (0, y, 0, 0)
+        self.log_btn.frame = (p, H - 52, W - 2 * p, 44)
+        self.info.frame = (p + 2, y, W - 2 * p - 4, max(0, H - 60 - y))
 
 
 # ---------------------------------------------------------------- health tab
@@ -754,23 +901,19 @@ class FitnessView(ui.View):
             return
         self._cali_set(ids[labels.index(c)])
 
-    @log.bg
     def node_menu(self, nid):
-        name, kind, target, req, cue = F.NODES[nid]
-        best = F.bests(self.entries)
-        st = F.node_state(nid, best)
-        unit = ' s hold' if kind == 'hold' else ' reps'
-        msg = '%s\n\nTarget: %d%s\nYour best: %d%s\n' % (cue, target, unit, best.get(nid, 0), unit)
-        if req:
-            msg += 'Needs: %s\n' % ', '.join('%s%s' % (F.NODES[r][0], ' ✓' if F.node_state(r, best) == 'mastered' else '')
-                                          for r in req)
-        if st == 'locked':
-            msg += '\nLocked: you can still log it if you already train it.'
-        try:
-            console.alert(name, msg, 'Log a set')
-        except KeyboardInterrupt:
-            return
+        v = SkillDetail(self, nid)
+        nav = self.navigation_view
+        if nav is not None:
+            nav.push_view(v)
+        else:
+            v.present('sheet')
+
+    @log.bg
+    def log_set_for(self, nid, detail=None):
         self._cali_set(nid)
+        if detail is not None:
+            on_main_thread(detail.refresh)()
 
     @log.bg
     def pick_goal(self):
