@@ -47,7 +47,7 @@ LIB = ('ptlib.theme', 'ptlib.storage', 'ptlib.ticker', 'ptlib.haptics', 'ptlib.g
        'ptlib.vision', 'ptlib.imgcanvas', 'ptapps.tagger', 'ptlib.elec', 'ptlib.eplot',
        'ptlib.pydeps', 'ptlib.mediatags', 'ptlib.savefile', 'ptlib.mp4edit',
        'ptlib.twin', 'ptlib.camlight',
-       'ptlib.roomgeo', 'ptlib.arkit', 'ptlib.twin3d', 'ptlib.scene3d', 'ptlib.hud', 'ptlib.fitness')
+       'ptlib.roomgeo', 'ptlib.arkit', 'ptlib.twin3d', 'ptlib.scene3d', 'ptlib.hud', 'ptlib.fitness', 'ptlib.moves')
 APPS = [
     ('volley', 'Volleyball', 'ptapps.volleyball', 'Score, serve/rotation, timeouts, subs, player stats'),
     ('count', 'Counter', 'ptapps.counter', 'Named tallies with clicks over 1 h, 24 h, 7 d, 30 d'),
