@@ -117,11 +117,14 @@ class EntryTab(ui.View):
         u = self.app.units
         c = theme.cell(F.summary(e, *u), F.detail(e, *u))
         c.text_label.text_color = DISC_COL.get(e['disc'], theme.TEXT)
+        img = thumb_image(moves.for_entry(e)[0][1])
+        if img is not None and getattr(c, 'image_view', None) is not None:
+            c.image_view.image = img
         return c
 
     def tableview_did_select(self, tv, section, row):
         if self.rows:
-            self.app.entry_menu(self.rows[row])
+            self.app.open_entry(self.rows[row])
 
     def tableview_can_delete(self, tv, section, row):
         return bool(self.rows)
@@ -360,7 +363,8 @@ class TreeView(ui.View):
                     dim = s == 'locked'
                     moves.draw(an, moves.key_time(an), tw, 36, fg=theme.MUTED if dim else theme.TEXT,
                                far='#3a424c' if dim else '#6b7580', prop='#343c46', pad=2,
-                               accent=theme.MUTED if dim else theme.AMBER)
+                               accent=theme.MUTED if dim else theme.AMBER, muscles=not dim,
+                               bg={'mastered': '#17352a', 'available': theme.PANEL, 'locked': '#14181d'}[s])
             ui.draw_string(name, rect=(x + 6, y + 5, w - tw - 10, 40), font=(theme.BOLD, 10),
                            color=theme.TEXT if s != 'locked' else theme.MUTED)
             if s == 'locked':
@@ -448,8 +452,36 @@ class SkillsTab(ui.View):
 
 
 
+def _visible(v):
+    while v is not None:
+        if v.hidden:
+            return False
+        v = v.superview
+    return True
+
+
+_THUMBS = {}
+
+
+def thumb_image(anim, size=44):
+    """Still frame of a move (its working position) as a cached ui.Image, for list rows."""
+    if anim is None:
+        return None
+    k = (id(anim), size)
+    if k not in _THUMBS:
+        try:
+            with ui.ImageContext(size, size) as ctx:
+                moves.draw(anim, moves.key_time(anim), size, size, pad=2, bg=theme.BG, muscles=False)
+                _THUMBS[k] = ctx.get_image()
+        except Exception:
+            _log.exception('thumbnail')
+            _THUMBS[k] = None
+    return _THUMBS[k]
+
+
 class MoveView(ui.View):
-    """Looping stick-figure demo of one skill."""
+    """Looping demo of one move: title, the animation (with a faint motion trail and the worked
+    muscles glowing), the current phase and rep count, muscles and the coaching cue."""
 
     def __init__(self):
         super().__init__()
@@ -458,20 +490,30 @@ class MoveView(ui.View):
         self.anim = None
         self.title = ''
         self.sub = ''
+        self.mus = ''
         self.hi = False
         self.t0 = time.time()
         self.update_interval = 1 / 30.0
 
     def set(self, nid, hi=False):
-        self.anim = moves.ANIMS.get(nid)
-        self.title = F.NODES[nid][0] if nid in F.NODES else ''
-        self.sub = self.anim.note if self.anim else ''
+        self.set_anim(moves.ANIMS.get(nid), F.NODES[nid][0] if nid in F.NODES else '', hi=hi)
+
+    def set_anim(self, anim, title, hi=False, sub=None):
+        self.anim = anim
+        self.title = title
+        self.sub = sub if sub is not None else (anim.note if anim else '')
+        self.mus = moves.muscles_text(anim) if anim else ''
         self.hi = hi
         self.t0 = time.time()
         self.set_needs_display()
 
+    def loops(self):
+        if not self.anim or not self.anim.period:
+            return 0
+        return int((time.time() - self.t0) / self.anim.period)
+
     def update(self):
-        if self.on_screen and self.anim is not None:
+        if self.anim is not None and self.on_screen and _visible(self):
             self.set_needs_display()
 
     def draw(self):
@@ -483,15 +525,267 @@ class MoveView(ui.View):
             b.stroke()
         ui.draw_string(self.title, rect=(8, 6, W - 16, 30), font=(theme.BOLD, 12),
                        color=theme.AMBER if self.hi else theme.TEXT, alignment=ui.ALIGN_CENTER)
+        foot = 58 if self.mus else 44
         if self.anim is not None:
+            t = time.time() - self.t0
             with ui.GState():
-                ui.concat_ctm(ui.Transform.translation(0, 30))
-                moves.draw(self.anim, time.time() - self.t0, W, H - 72, pad=8)
-        ui.draw_string(self.sub, rect=(8, H - 38, W - 16, 34), font=(theme.FONT, 10), color=theme.MUTED,
+                ui.concat_ctm(ui.Transform.translation(0, 28))
+                moves.draw(self.anim, t, W, H - 28 - foot - 16, pad=8, bg=theme.PANEL, ghost=True)
+            ph = self.anim.phase(t)
+            y = H - foot - 14
+            if ph:
+                ui.draw_string(ph, rect=(10, y, W * 0.7, 14), font=(theme.BOLD, 11), color=theme.AMBER)
+            if self.anim.period:
+                ui.draw_string('rep %d' % (self.loops() + 1), rect=(W * 0.6, y, W * 0.4 - 10, 14),
+                               font=(theme.MONO, 10), color=theme.MUTED, alignment=ui.ALIGN_RIGHT)
+        if self.mus:
+            ui.draw_string('Works: ' + self.mus, rect=(8, H - foot + 2, W - 16, 14), font=(theme.FONT, 10),
+                           color='#ff8a66', alignment=ui.ALIGN_CENTER)
+        ui.draw_string(self.sub, rect=(8, H - 40, W - 16, 36), font=(theme.FONT, 10), color=theme.MUTED,
                        alignment=ui.ALIGN_CENTER)
 
     def layout(self):
         self.set_needs_display()
+
+
+class MoveTile(ui.View):
+    """Grid tile in the Moves library: animates only while scrolled into view."""
+
+    def __init__(self, item, scroll, on_tap):
+        super().__init__()
+        self.item, self.scroll, self.on_tap = item, scroll, on_tap
+        self.anim = item[2]
+        self.background_color = theme.PANEL
+        self.corner_radius = 9
+        self.t0 = time.time() - (hash(item[0]) % 97) / 30.0
+        self.update_interval = 1 / 15.0
+
+    def in_view(self):
+        sv = self.scroll
+        oy = sv.content_offset[1]
+        return self.y + self.height > oy and self.y < oy + sv.height and _visible(sv)
+
+    def update(self):
+        if self.on_screen and self.in_view():
+            self.set_needs_display()
+
+    def draw(self):
+        W, H = self.width, self.height
+        with ui.GState():
+            ui.concat_ctm(ui.Transform.translation(0, 2))
+            moves.draw(self.anim, time.time() - self.t0, W, H - 26, pad=5, bg=theme.PANEL)
+        ui.draw_string(self.item[1], rect=(4, H - 26, W - 8, 24), font=(theme.FONT, 10), color=theme.TEXT,
+                       alignment=ui.ALIGN_CENTER)
+
+    def touch_began(self, touch):
+        self.down = touch.location
+
+    def touch_ended(self, touch):
+        d = getattr(self, 'down', None)
+        self.down = None
+        if d is not None and abs(touch.location[0] - d[0]) + abs(touch.location[1] - d[1]) < 12:
+            self.on_tap(self.item)
+
+
+FILTERS = [('all', 'All'), ('cardio', 'Cardio'), ('cali', 'Skills'), ('strength', 'Strength'),
+           ('mobility', 'Mobility'), ('sports', 'Sports')]
+
+
+@log.instrument
+class LibraryTab(ui.View):
+    """Every move the app knows, animated: tap one for the full demo and to log it."""
+
+    def __init__(self, app):
+        super().__init__()
+        self.app = app
+        self.background_color = theme.BG
+        self.filter = app.d.get('lib_filter', 'all')
+        self.pills = []
+        for key, title in FILTERS:
+            b = ui.Button(title=title)
+            b.font = (theme.FONT, 12)
+            b.corner_radius = 13
+            b.name = key
+            b.action = self.on_filter
+            self.pills.append(b)
+            self.add_subview(b)
+        self.head = theme.label('', 11, theme.MUTED, align=ui.ALIGN_LEFT)
+        self.add_subview(self.head)
+        self.sv = ui.ScrollView()
+        self.sv.background_color = theme.BG
+        self.add_subview(self.sv)
+        self.secs = moves.library()
+        self.built = None
+
+    def on_filter(self, sender):
+        self.filter = sender.name
+        self.app.d['lib_filter'] = self.filter
+        self.built = None
+        self.refresh()
+
+    def refresh(self):
+        for b in self.pills:
+            on = b.name == self.filter
+            b.background_color = theme.AMBER if on else theme.PANEL
+            b.tint_color = theme.BG if on else theme.TEXT
+        n = sum(len(items) for d, _, items in self.secs if self.filter in ('all', d))
+        self.head.text = '%d moves · worked muscles glow · tap one to watch it big and log it' % n
+        self.layout()
+
+    def build(self, W):
+        for v in list(self.sv.subviews):
+            self.sv.remove_subview(v)
+        p, cols = 8, 3
+        tw = (W - p * (cols + 1)) / float(cols)
+        th = tw * 1.08 + 24
+        y = 4
+        for disc, name, items in self.secs:
+            if self.filter not in ('all', disc):
+                continue
+            if self.filter == 'all':
+                lb = theme.label(name.upper(), 11, DISC_COL.get(disc, theme.TEXT), bold=True, align=ui.ALIGN_LEFT)
+                lb.frame = (p + 2, y, W, 16)
+                self.sv.add_subview(lb)
+                y += 20
+            for i, it in enumerate(items):
+                t = MoveTile(it, self.sv, self.app.open_move)
+                t.frame = (p + (i % cols) * (tw + p), y + (i // cols) * (th + p), tw, th)
+                self.sv.add_subview(t)
+            y += ((len(items) + cols - 1) // cols) * (th + p) + 6
+        self.sv.content_size = (W, y + 10)
+        self.built = (W, self.filter)
+
+    def layout(self):
+        W, H, p = self.width, self.height, 8
+        x = p
+        bw = (W - p * (len(self.pills) + 1)) / float(len(self.pills))
+        for b in self.pills:
+            b.frame = (x, 6, bw, 28)
+            x += bw + p
+        self.head.frame = (p + 2, 38, W - 2 * p, 16)
+        self.sv.frame = (0, 58, W, max(0, H - 58))
+        if W > 0 and self.built != (W, self.filter):
+            self.build(W)
+
+
+@log.instrument
+class MoveDetail(ui.View):
+    """One activity or lift: big animation, what it works, your history, and a log button."""
+
+    def __init__(self, app, kind, key, title, anim):
+        super().__init__()
+        self.app, self.kind, self.key = app, kind, key
+        self.name = title
+        self.background_color = theme.BG
+        self.mv = MoveView()
+        self.mv.set_anim(anim, title, hi=True)
+        self.info = theme.label('', 12, theme.TEXT, align=ui.ALIGN_LEFT, lines=0)
+        self.log_btn = theme.button('+ Log %s' % title, self.on_log, bg=theme.PANEL_HI, fg=theme.AMBER, size=16)
+        for v in (self.mv, self.info, self.log_btn):
+            self.add_subview(v)
+        self.refresh()
+
+    def history(self):
+        es = []
+        for e in self.app.entries:
+            if self.kind == 'act' and e.get('act') == self.key:
+                es.append(e)
+            elif self.kind == 'lift' and any(x.get('ex') == self.key for x in e.get('sets') or []):
+                es.append(e)
+        return es
+
+    def refresh(self):
+        es = self.history()
+        u = self.app.units
+        lines = []
+        if es:
+            last = es[-1]
+            lines.append('Logged %d time%s · last %s' % (len(es), '' if len(es) == 1 else 's',
+                                                         datetime.fromtimestamp(last['t']).strftime('%a %d %b')))
+            if self.kind == 'lift':
+                hist = F.lift_history(self.app.entries).get(self.key) or []
+                if hist:
+                    k = F.KG_PER_LB if u[1] == 'lb' else 1.0
+                    lines.append('Best e1RM %.0f %s' % (max(v for t, v, s_ in hist) / k, u[1]))
+            else:
+                lines.append('Last: ' + F.detail(last, *u))
+        else:
+            lines.append('Not logged yet.')
+        self.info.text = '\n'.join(lines)
+
+    def on_log(self, sender):
+        if self.kind == 'lift':
+            self.app.log_lift(self.key, self)
+        else:
+            self.app.log_activity(F.ACT[self.key][2], self.key, self)
+
+    def layout(self):
+        W, H, p = self.width, self.height, 8
+        ph = min(460.0, max(240.0, H * 0.62))
+        self.mv.frame = (p, p, W - 2 * p, ph)
+        self.info.frame = (p + 2, p + ph + p, W - 2 * p - 4, max(0, H - ph - 80))
+        self.log_btn.frame = (p, H - 52, W - 2 * p, 44)
+
+
+@log.instrument
+class EntryDetail(ui.View):
+    """A logged workout: its moves playing in turn, the numbers, and Edit / Delete / Send."""
+
+    def __init__(self, app, e):
+        super().__init__()
+        self.app, self.e = app, e
+        self.name = F.DISC_NAME.get(e['disc'], 'Workout')
+        self.background_color = theme.BG
+        self.seq = moves.for_entry(e)
+        self.i = 0
+        self.mv = MoveView()
+        self.info = theme.label('', 12, theme.TEXT, align=ui.ALIGN_LEFT, lines=0)
+        self.btns = []
+        acts = [('Edit', lambda s: self.app.edit_entry(self.e, self)),
+                ('Delete', lambda s: self.app.delete_entry(self.e, self))]
+        if e.get('src') == 'app' and not e.get('synced'):
+            acts.append(('Send to Health', lambda s: self.app.health_send([self.e])))
+        for t, a in acts:
+            b = theme.button(t, a, bg=theme.PANEL_HI if t == 'Edit' else theme.PANEL,
+                             fg=theme.RED if t == 'Delete' else theme.AMBER if t == 'Edit' else theme.TEXT, size=14)
+            self.btns.append(b)
+        for v in [self.mv, self.info] + self.btns:
+            self.add_subview(v)
+        self.show(0)
+        self.refresh()
+        self.update_interval = 0.5 if len(self.seq) > 1 else 0
+
+    def show(self, i):
+        self.i = i % len(self.seq)
+        ex, anim = self.seq[self.i]
+        title = F.NODES[ex][0] if ex in F.NODES else ex if ex else F.ACT.get(self.e['act'], F.ACT['sport'])[1]
+        if len(self.seq) > 1:
+            title += '  (%d/%d)' % (self.i + 1, len(self.seq))
+        self.mv.set_anim(anim, title, hi=True)
+
+    def update(self):
+        if self.on_screen and self.mv.anim is not None and self.mv.loops() >= 2:
+            self.show(self.i + 1)
+
+    def refresh(self):
+        e, u = self.e, self.app.units
+        lines = [F.summary(e, *u), F.detail(e, *u)]
+        sets = e.get('sets') or []
+        if sets:
+            lines.append('')
+            lines += [F.set_text(x, u[1]) for x in sets[-12:]]
+        if e.get('notes'):
+            lines += ['', e['notes']]
+        self.info.text = '\n'.join(lines)
+
+    def layout(self):
+        W, H, p = self.width, self.height, 8
+        ph = min(420.0, max(220.0, H * 0.5))
+        self.mv.frame = (p, p, W - 2 * p, ph)
+        bw = (W - p * (len(self.btns) + 1)) / float(len(self.btns))
+        for i, b in enumerate(self.btns):
+            b.frame = (p + i * (bw + p), H - 50, bw, 42)
+        self.info.frame = (p + 2, p + ph + p, W - 2 * p - 4, max(0, H - ph - 76))
 
 
 @log.instrument
@@ -662,7 +956,7 @@ class HealthTab(ui.View):
 
 # ---------------------------------------------------------------- main view
 TABS = [('Overview', 'over'), ('Cardio', 'cardio'), ('Skills', 'cali'), ('Strength', 'strength'),
-        ('Mobility', 'mobility'), ('Sports', 'sports'), ('Health', 'health')]
+        ('Mobility', 'mobility'), ('Sports', 'sports'), ('Moves', 'moves'), ('Health', 'health')]
 
 
 @log.instrument
@@ -678,7 +972,7 @@ class FitnessView(ui.View):
         self.d.setdefault('health', {})
         self.waiting = None          # ('pull' | 'send', deadline, [ids])
         self.tabs = [OverviewTab(self), CardioTab(self), SkillsTab(self), StrengthTab(self),
-                     MobilityTab(self), SportsTab(self), HealthTab(self)]
+                     MobilityTab(self), SportsTab(self), LibraryTab(self), HealthTab(self)]
         self.bar = ui.ScrollView()
         self.bar.shows_horizontal_scroll_indicator = False
         self.tab_btns = []
@@ -760,12 +1054,15 @@ class FitnessView(ui.View):
             self.log_activity(disc)
 
     @log.bg
-    def log_activity(self, disc):
+    def log_activity(self, disc, act=None, page=None):
         acts = [a for a in F.ACTIVITIES if a[2] == disc]
-        c = dialogs.list_dialog('Activity', [a[1] for a in acts])
-        if c is None:
-            return
-        a = [x for x in acts if x[1] == c][0]
+        if act in F.ACT:
+            a = F.ACT[act]
+        else:
+            c = dialogs.list_dialog('Activity', [a[1] for a in acts])
+            if c is None:
+                return
+            a = [x for x in acts if x[1] == c][0]
         dist, mass = self.units
         fields = [{'type': 'datetime', 'key': 't', 'title': 'Start', 'value': datetime.now()},
                   {'type': 'number', 'key': 'min', 'title': 'Minutes', 'value': '30'}]
@@ -797,12 +1094,13 @@ class FitnessView(ui.View):
             self.entries.append(e)
             self.entries.sort(key=lambda x: x['t'])
         self._apply(add)
+        self._refresh_page(page)
         haptics.tap(1)
         if r.get('send'):
             self.health_send([e])
 
     @log.bg
-    def log_lift(self):
+    def log_lift(self, lift=None, page=None):
         mass = self.units[1]
         recent = []
         for e in reversed(self.entries):
@@ -810,7 +1108,7 @@ class FitnessView(ui.View):
                 if e['disc'] == 'strength' and s['ex'] not in recent:
                     recent.append(s['ex'])
         names = recent[:8] + [x for x in F.STRENGTH_LIFTS if x not in recent] + ['Other…']
-        c = dialogs.list_dialog('Lift', names)
+        c = lift or dialogs.list_dialog('Lift', names)
         if c is None:
             return
         if c == 'Other…':
@@ -847,6 +1145,7 @@ class FitnessView(ui.View):
             sess = F.session_for(self.entries, 'strength', kg=self.d['kg'])
             F.add_set(sess, {'ex': c, 'kg': kg, 'reps': reps, 'sets': sets}, self.d['kg'])
         self._apply(add)
+        self._refresh_page(page)
         if kg and F.e1rm(kg, reps) > old_pr and old_pr:
             haptics.tap(2)
             console.hud_alert('New %s PR: e1RM %.0f %s' % (c, F.e1rm(kg, reps) / k, mass), 'success', 1.6)
@@ -901,13 +1200,42 @@ class FitnessView(ui.View):
             return
         self._cali_set(ids[labels.index(c)])
 
-    def node_menu(self, nid):
-        v = SkillDetail(self, nid)
+    def push(self, v):
         nav = self.navigation_view
         if nav is not None:
             nav.push_view(v)
         else:
             v.present('sheet')
+
+    def node_menu(self, nid):
+        self.push(SkillDetail(self, nid))
+
+    def open_move(self, item):
+        key, title, anim, kind = item
+        if kind == 'skill':
+            self.node_menu(key)
+        else:
+            self.push(MoveDetail(self, kind, key, title, anim))
+
+    def open_entry(self, e):
+        self.push(EntryDetail(self, e))
+
+    @on_main_thread
+    def _refresh_page(self, page):
+        if page is not None:
+            page.refresh()
+
+    @log.bg
+    def delete_entry(self, e, page=None):
+        try:
+            console.alert('Delete this workout?', F.summary(e, *self.units), 'Delete')
+        except KeyboardInterrupt:
+            return
+        if e in self.entries:
+            self._apply(lambda: self.entries.remove(e))
+        _log.info('deleted %s %s', e['act'], e['id'])
+        if page is not None and page.navigation_view is not None:
+            on_main_thread(page.navigation_view.pop_view)()
 
     @log.bg
     def log_set_for(self, nid, detail=None):
@@ -930,49 +1258,33 @@ class FitnessView(ui.View):
         self._apply(lambda: self.d.__setitem__('goal', gid))
 
     @log.bg
-    def entry_menu(self, e):
+    def edit_entry(self, e, page=None):
         u = self.units
-        msg = F.detail(e, *u)
-        sets = e.get('sets') or []
-        if sets:
-            msg += '\n\n' + '\n'.join(F.set_text(s, u[1]) for s in sets[-12:])
-        if e.get('notes'):
-            msg += '\n\n' + e['notes']
-        buttons = ['Edit', 'Delete'] + (['Send to Health'] if e.get('src') == 'app' and not e.get('synced') else [])
-        try:
-            c = console.alert(F.summary(e, *u), msg, *buttons)
-        except KeyboardInterrupt:
+        dist = u[0]
+        k = F.KM_PER_MI if dist == 'mi' else 1.0
+        fields = [{'type': 'datetime', 'key': 't', 'title': 'Start', 'value': datetime.fromtimestamp(e['t'])},
+                  {'type': 'number', 'key': 'min', 'title': 'Minutes', 'value': '%g' % round(e['dur'] / 60.0, 1)},
+                  {'type': 'number', 'key': 'kcal', 'title': 'Calories', 'value': '%d' % (e.get('kcal') or 0)}]
+        if e.get('km') is not None or F.ACT.get(e['act'], F.ACT['sport'])[5]:
+            fields.append({'type': 'number', 'key': 'dist', 'title': 'Distance (%s)' % dist,
+                           'value': '%g' % round((e.get('km') or 0) / k, 2)})
+        fields.append({'type': 'text', 'key': 'notes', 'title': 'Notes', 'value': e.get('notes', '')})
+        r = dialogs.form_dialog('Edit', fields)
+        if not r:
             return
-        choice = buttons[c - 1]
-        if choice == 'Delete':
-            self._apply(lambda: self.entries.remove(e))
-        elif choice == 'Send to Health':
-            self.health_send([e])
-        else:
-            dist = u[0]
-            k = F.KM_PER_MI if dist == 'mi' else 1.0
-            fields = [{'type': 'datetime', 'key': 't', 'title': 'Start', 'value': datetime.fromtimestamp(e['t'])},
-                      {'type': 'number', 'key': 'min', 'title': 'Minutes', 'value': '%g' % round(e['dur'] / 60.0, 1)},
-                      {'type': 'number', 'key': 'kcal', 'title': 'Calories', 'value': '%d' % (e.get('kcal') or 0)}]
-            if e.get('km') is not None or F.ACT.get(e['act'], F.ACT['sport'])[5]:
-                fields.append({'type': 'number', 'key': 'dist', 'title': 'Distance (%s)' % dist,
-                               'value': '%g' % round((e.get('km') or 0) / k, 2)})
-            fields.append({'type': 'text', 'key': 'notes', 'title': 'Notes', 'value': e.get('notes', '')})
-            r = dialogs.form_dialog('Edit', fields)
-            if not r:
-                return
 
-            def upd():
-                e['t'] = _ts(r.get('t'))
-                e['dur'] = (_f(r.get('min'), e['dur'] / 60.0) or 0) * 60.0
-                e['kcal'] = _f(r.get('kcal'), e.get('kcal'))
-                if 'dist' in r:
-                    km = _f(r.get('dist'))
-                    e['km'] = km * k if km else None
-                e['notes'] = r.get('notes', '')
-                e['synced'] = False if e.get('src') == 'app' else e.get('synced')
-                self.entries.sort(key=lambda x: x['t'])
-            self._apply(upd)
+        def upd():
+            e['t'] = _ts(r.get('t'))
+            e['dur'] = (_f(r.get('min'), e['dur'] / 60.0) or 0) * 60.0
+            e['kcal'] = _f(r.get('kcal'), e.get('kcal'))
+            if 'dist' in r:
+                km = _f(r.get('dist'))
+                e['km'] = km * k if km else None
+            e['notes'] = r.get('notes', '')
+            e['synced'] = False if e.get('src') == 'app' else e.get('synced')
+            self.entries.sort(key=lambda x: x['t'])
+        self._apply(upd)
+        self._refresh_page(page)
 
     @log.bg
     def set_weight(self):
